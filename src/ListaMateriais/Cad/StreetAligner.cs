@@ -63,6 +63,117 @@ internal static partial class StreetAligner
         return $"{kind} {rest}";
     }
 
+    /// <summary>Points along the lines of the drawing (curbs, lots, network), where they land with these settings.</summary>
+    public static List<(double Lat, double Lon)> LinePoints(CadDrawing drawing, CadGeoSettings settings, ISet<string> layers)
+    {
+        var points = new List<(double, double)>();
+        var step = 2.0 / settings.UnitScale;
+        foreach (var entity in CadMapBuilder.OnTheMap(drawing, settings, layers).Kept)
+        {
+            if (entity.Kind != CadKind.Path || entity.Points.Count < 2)
+                continue;
+            for (var i = 1; i < entity.Points.Count; i++)
+            {
+                var (a, b) = (entity.Points[i - 1], entity.Points[i]);
+                var length = Math.Sqrt((b.X - a.X) * (b.X - a.X) + (b.Y - a.Y) * (b.Y - a.Y));
+                var steps = Math.Min(500, Math.Max(1, (int)(length / step)));
+                for (var s = 0; s < steps; s++)
+                {
+                    var (lat, lon) = CadMapBuilder.ToLatLon(settings, a.X + (b.X - a.X) * s / steps, a.Y + (b.Y - a.Y) * s / steps);
+                    if (double.IsFinite(lat) && double.IsFinite(lon))
+                        points.Add((lat, lon));
+                }
+            }
+        }
+        // Enough for a fit; more only slows it down.
+        if (points.Count > 60_000)
+        {
+            var keep = points.Count / 60_000 + 1;
+            points = [.. points.Where((_, i) => i % keep == 0)];
+        }
+        return points;
+    }
+
+    /// <summary>
+    /// Fine tuning after the names: the lines of the drawing (curbs, lots, the network itself) run along the streets,
+    /// on both sides, so the shift that puts the most of them close to the street lines, within some 40 m, is the exact
+    /// one. Names are written beside the street, which leaves them a few meters off; the lines are not.
+    /// </summary>
+    public static StreetFit Snap(StreetFit fit, IReadOnlyList<(double Lat, double Lon)> lines,
+        IReadOnlyDictionary<string, List<List<(double Lat, double Lon)>>> streets)
+    {
+        if (lines.Count == 0 || streets.Count == 0)
+            return fit;
+        var lat0 = Median(lines.Select(p => p.Lat));
+        var lon0 = Median(lines.Select(p => p.Lon));
+        var cos = Math.Cos(lat0 * Math.PI / 180);
+        (double X, double Y) Local(double lat, double lon) => ((lon - lon0) * MetersPerDegree * cos, (lat - lat0) * MetersPerDegree);
+        var segments = streets.Values.SelectMany(s => s)
+            .SelectMany(line => line.Zip(line.Skip(1), (a, b) => (Local(a.Lat, a.Lon), Local(b.Lat, b.Lon)))).ToList();
+
+        // Only the points near a street once moved by the names: lines across the blocks say nothing.
+        const double near = 40;
+        var grid = new Dictionary<(int, int), List<((double X, double Y) A, (double X, double Y) B)>>();
+        const double cell = 25;
+        foreach (var (a, b) in segments)
+        {
+            var length = Math.Sqrt((b.X - a.X) * (b.X - a.X) + (b.Y - a.Y) * (b.Y - a.Y));
+            var steps = Math.Max(1, (int)Math.Ceiling(length / cell));
+            var cells = new HashSet<(int, int)>();
+            for (var s = 0; s <= steps; s++)
+            {
+                var (x, y) = (a.X + (b.X - a.X) * s / steps, a.Y + (b.Y - a.Y) * s / steps);
+                for (var i = -3; i <= 3; i++)
+                    for (var j = -3; j <= 3; j++)
+                        cells.Add(((int)Math.Floor(x / cell) + i, (int)Math.Floor(y / cell) + j));
+            }
+            foreach (var key in cells)
+            {
+                if (!grid.TryGetValue(key, out var list))
+                    grid[key] = list = [];
+                list.Add((a, b));
+            }
+        }
+        var points = lines.Select(p => Local(p.Lat, p.Lon)).Select(p => (X: p.X + fit.EastMeters, Y: p.Y + fit.NorthMeters))
+            .Where(p => Nearest(p.X, p.Y) <= near).ToList();
+        if (points.Count < 200)
+            return fit;
+        if (points.Count > 15_000)
+        {
+            var keep = points.Count / 15_000 + 1;
+            points = [.. points.Where((_, i) => i % keep == 0)];
+        }
+
+        // A point counts fully on the street line and less as it goes away, up to 12 m: curbs on both sides pull
+        // equally, so the street lands between them.
+        double Score(double dx, double dy) => points.Sum(p => Math.Min(Nearest(p.X + dx, p.Y + dy), 12));
+        var (bx, by, bs) = (0.0, 0.0, Score(0, 0));
+        foreach (var step in new[] { 4.0, 1.0, 0.25 })
+        {
+            var (cx, cy) = (bx, by);
+            for (var i = -8; i <= 8; i++)
+            {
+                for (var j = -8; j <= 8; j++)
+                {
+                    var s = Score(cx + i * step, cy + j * step);
+                    if (s < bs)
+                        (bx, by, bs) = (cx + i * step, cy + j * step, s);
+                }
+            }
+        }
+        return fit with { EastMeters = fit.EastMeters + bx, NorthMeters = fit.NorthMeters + by };
+
+        double Nearest(double x, double y)
+        {
+            if (!grid.TryGetValue(((int)Math.Floor(x / cell), (int)Math.Floor(y / cell)), out var list))
+                return double.MaxValue;
+            var best = double.MaxValue;
+            foreach (var (a, b) in list)
+                best = Math.Min(best, ToSegment(x, y, a, b));
+            return best;
+        }
+    }
+
     /// <summary>The street names written in the drawing, where they land with these settings.</summary>
     public static List<StreetLabel> Labels(CadDrawing drawing, CadGeoSettings settings, ISet<string> layers)
     {
@@ -84,8 +195,8 @@ internal static partial class StreetAligner
     /// </summary>
     /// <exception cref="HttpRequestException">No internet.</exception>
     /// <exception cref="GeocoderRefusedException">The map service refuses to answer.</exception>
-    public static async Task<StreetFit?> FindAsync(IReadOnlyList<StreetLabel> labels, NominatimGeocoder geocoder,
-        IProgress<string>? progress, CancellationToken cancel)
+    public static async Task<StreetFit?> FindAsync(IReadOnlyList<StreetLabel> labels, IReadOnlyList<(double Lat, double Lon)> lines,
+        NominatimGeocoder geocoder, IProgress<string>? progress, CancellationToken cancel)
     {
         if (labels.Count == 0)
             return null;
@@ -99,11 +210,12 @@ internal static partial class StreetAligner
         for (var i = 0; i < names.Count; i++)
         {
             progress?.Report($"Procurando as ruas no mapa... {i + 1} de {names.Count}");
-            var lines = await StreetAsync(geocoder, names[i], city, state, centerLat, centerLon, cancel).ConfigureAwait(false);
-            if (lines.Count > 0)
-                streets[names[i]] = lines;
+            var found = await StreetAsync(geocoder, names[i], city, state, centerLat, centerLon, cancel).ConfigureAwait(false);
+            if (found.Count > 0)
+                streets[names[i]] = found;
         }
-        return Solve(labels, streets, SearchMeters);
+        var fit = Solve(labels, streets, SearchMeters);
+        return fit is null ? null : Snap(fit, lines, streets);
     }
 
     /// <summary>
