@@ -197,8 +197,8 @@ internal sealed class DwgPage : Page
         {
             using var geocoder = new NominatimGeocoder();
             using var cancel = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-            var labels = await Task.Run(() => StreetAligner.Labels(drawing, start, layers));
-            var fit = labels.Count == 0 ? null : await StreetAligner.FindAsync(labels, geocoder, progress, cancel.Token);
+            var (labels, lines) = await Task.Run(() => (StreetAligner.Labels(drawing, start, layers), StreetAligner.LinePoints(drawing, start, layers)));
+            var fit = labels.Count == 0 ? null : await StreetAligner.FindAsync(labels, lines, geocoder, progress, cancel.Token);
             if (fit is not null && !ReferenceEquals(drawing, _drawing))
                 return;
             if (fit is null)
