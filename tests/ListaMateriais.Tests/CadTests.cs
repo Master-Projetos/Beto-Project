@@ -48,6 +48,56 @@ public class Sad69Tests
     }
 }
 
+public class OutsideTheMapTests
+{
+    private static CadEntity Line(string layer, double x1, double y1, double x2, double y2)
+    {
+        var line = new CadEntity { Kind = CadKind.Path, Layer = layer };
+        line.Points.Add(new CadPoint(x1, y1));
+        line.Points.Add(new CadPoint(x2, y2));
+        return line;
+    }
+
+    [Fact]
+    public void LeavesOutTheLegendNearTheOriginAndStrayElements()
+    {
+        var drawing = new CadDrawing();
+        for (var i = 0; i < 10; i++)
+            drawing.Model.Add(Line("REDE", 445600 + i * 50, 7459400, 445650 + i * 50, 7459450));
+        drawing.Model.Add(Line("CARIMBO", -900, -190, -820, -90));            // the stamp, at small coordinates
+        drawing.Model.Add(Line("REDE", 445600, 7459400, 445650, 7259400));    // a line 200 km long
+        var settings = new CadGeoSettings(false, 23, true, 1.0, false);
+
+        var map = CadMapBuilder.Build(drawing, settings, new HashSet<string> { "REDE", "CARIMBO" });
+
+        Assert.Equal(10, map.Features.Count);
+        Assert.Equal(2, map.OutsideMap);
+        Assert.InRange(map.ExtentKm, 0.3, 1.0);
+    }
+}
+
+public class OffsetTests
+{
+    [Fact]
+    public void MovesAUtmDrawingByTheMetersGiven()
+    {
+        var settings = new CadGeoSettings(false, 23, true, 1.0, false, EastMeters: -12, NorthMeters: -32);
+
+        Assert.Equal(Utm.ToLatLon(23, true, 332988, 7393968), CadMapBuilder.ToLatLon(settings, 333000, 7394000));
+    }
+
+    [Fact]
+    public void MovesADrawingInDegreesByTheMetersGiven()
+    {
+        var settings = new CadGeoSettings(true, 23, true, 1.0, false, EastMeters: 100, NorthMeters: -100);
+
+        var (latitude, longitude) = CadMapBuilder.ToLatLon(settings, -45.0, -22.0);
+
+        Assert.Equal(-22.0 - 0.000898, latitude, 5);
+        Assert.Equal(-45.0 + 0.000969, longitude, 5);
+    }
+}
+
 public class BlockDataTests
 {
     private static readonly CadGeoSettings Utm23S = new(false, 23, true, 1.0, false);
@@ -313,4 +363,77 @@ public class DwgReaderTests
         Encoding.ASCII.GetBytes("AC1032").CopyTo(truncated, 0);
         Assert.Throws<AppException>(() => DwgReader.Read(truncated));
     }
+}
+
+public class StreetAlignerTests
+{
+    private const double Degree = 111_320;
+
+    // Three streets in a little grid near Tremembé, as the map has them.
+    private static readonly Dictionary<string, List<List<(double Lat, double Lon)>>> Streets = new()
+    {
+        ["Rua Amadeu Pini"] = [[At(0, 0), At(600, 0)]],
+        ["Rua Ernesto Naresi"] = [[At(0, 200), At(600, 200)]],
+        ["Avenida Sete de Janeiro"] = [[At(300, -200), At(300, 500)]],
+    };
+
+    private static (double Lat, double Lon) At(double east, double north) =>
+        (-22.96 + north / Degree, -45.55 + east / (Degree * Math.Cos(-22.96 * Math.PI / 180)));
+
+    private static StreetLabel Label(string name, double east, double north)
+    {
+        var (lat, lon) = At(east, north);
+        return new StreetLabel(name, lat, lon);
+    }
+
+    [Fact]
+    public void FindsTheShiftThatPutsTheNamesOnTheirStreets()
+    {
+        // The drawing sits 1900 m east and 500 m north of where it should; names a few meters off the street.
+        List<StreetLabel> labels =
+        [
+            Label("Rua Amadeu Pini", 1900 + 100, 500 + 4), Label("Rua Amadeu Pini", 1900 + 450, 500 - 3),
+            Label("Rua Ernesto Naresi", 1900 + 150, 500 + 205), Label("Rua Ernesto Naresi", 1900 + 500, 500 + 196),
+            Label("Avenida Sete de Janeiro", 1900 + 305, 500 + 100), Label("Avenida Sete de Janeiro", 1900 + 296, 500 + 400),
+        ];
+
+        var fit = StreetAligner.Solve(labels, Streets, StreetAligner.SearchMeters);
+
+        Assert.NotNull(fit);
+        Assert.InRange(fit.EastMeters, -1906, -1894);
+        Assert.InRange(fit.NorthMeters, -506, -494);
+        Assert.Equal(3, fit.Streets);
+    }
+
+    [Fact]
+    public void LeavesADrawingAlreadyOnItsStreetsWhereItIs()
+    {
+        List<StreetLabel> labels =
+        [
+            Label("Rua Amadeu Pini", 100, 3), Label("Rua Ernesto Naresi", 400, 197), Label("Avenida Sete de Janeiro", 303, 50),
+            Label("Avenida Sete de Janeiro", 298, 350),
+        ];
+
+        var fit = StreetAligner.Solve(labels, Streets, StreetAligner.SearchMeters);
+
+        Assert.NotNull(fit);
+        Assert.Equal((0.0, 0.0), (fit.EastMeters, fit.NorthMeters));
+    }
+
+    [Fact]
+    public void GivesUpWhenTooFewStreetsAreOnTheMap()
+    {
+        List<StreetLabel> labels = [Label("Rua Amadeu Pini", 100, 3), Label("Rua Que Nao Existe", 400, 197)];
+
+        Assert.Null(StreetAligner.Solve(labels, Streets, StreetAligner.SearchMeters));
+    }
+
+    [Theory]
+    [InlineData("R. ANÍBAL ORTIZ PATO", "Rua ANIBAL ORTIZ PATO")]
+    [InlineData("AV 7 DE JANEIRO", "Avenida 7 DE JANEIRO")]
+    [InlineData("RUA 8", null)]
+    [InlineData("RUA PROJETADA \"A\"", null)]
+    [InlineData("POSTE 12", null)]
+    public void ReadsStreetNamesFromTheLabels(string text, string? expected) =>
+        Assert.Equal(expected, StreetAligner.StreetName(text));
 }

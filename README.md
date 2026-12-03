@@ -167,6 +167,12 @@ text `.dxf`). The file is read by the app itself, with no AutoCAD, no converter 
   insertion point is marked where the drawing shows.
 - **Datum:** SIRGAS 2000 / WGS 84 or SAD 69 (moved with the IBGE shift). SAD 69 is preselected when a text of the
   drawing names it or its origin ("Chuá").
+- **Fine adjustment:** meters to the east and to the north that move the whole drawing, for bases that sit off the
+  streets whatever the datum. It is remembered for each file name; measure what is missing with Google Earth's ruler.
+- **Aligned by street names:** when a drawing is opened (or with "Acertar pelas ruas"), the street names written in
+  it are looked up on OpenStreetMap and the fine adjustment is set to the shift that puts them on their streets. A
+  drawing that already sits on them is left alone. Only the street names, city and state are sent.
+- Legends, stamps and notes drawn far from the real coordinates (near the origin, say) are left out of the map.
 - A damaged file never crashes the app: the objects that cannot be read are skipped and counted.
 
 ## Presentations (PowerPoint)
