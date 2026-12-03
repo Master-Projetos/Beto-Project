@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -430,6 +431,22 @@ internal static partial class Config
         Write("dwgUnit", unit);
         Write("dwgDrawBlocks", drawBlocks);
     }
+
+    /// <summary>The fine adjustment, in meters, last used for a drawing of this name; zero for a new one.</summary>
+    public static (double East, double North) LoadDwgOffset(string drawing)
+    {
+        var saved = Read<string?>(OffsetKey(drawing), null)?.Split(';');
+        return saved is [var east, var north]
+               && double.TryParse(east, NumberStyles.Float, CultureInfo.InvariantCulture, out var e)
+               && double.TryParse(north, NumberStyles.Float, CultureInfo.InvariantCulture, out var n)
+            ? (e, n)
+            : (0, 0);
+    }
+
+    public static void SaveDwgOffset(string drawing, double east, double north) =>
+        Write(OffsetKey(drawing), string.Create(CultureInfo.InvariantCulture, $"{east};{north}"));
+
+    private static string OffsetKey(string drawing) => "dwgOffset:" + Path.GetFileName(drawing).ToUpperInvariant();
 
     /// <summary>How the last map check was made: join distance and longest span, in meters, and whether spans are checked.</summary>
     public static (int JoinDistance, bool CheckSpans, int MaxSpan) LoadCheckOptions() =>

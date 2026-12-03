@@ -7,7 +7,10 @@ namespace ListaMateriais.Cad;
 /// <param name="UnitScale">Meters per drawing unit (1 for a drawing in meters, 0.001 for millimeters).</param>
 /// <param name="DrawBlocks">Also draws what is inside the block references, not only a marker at each.</param>
 /// <param name="Sad69">The drawing is in the old SAD 69 datum, and is moved to SIRGAS 2000.</param>
-internal sealed record CadGeoSettings(bool Degrees, int Zone, bool South, double UnitScale, bool DrawBlocks, bool Sad69 = false);
+/// <param name="EastMeters">Moves the whole drawing to the east (negative: west), for one that is off the streets.</param>
+/// <param name="NorthMeters">Moves the whole drawing to the north (negative: south).</param>
+internal sealed record CadGeoSettings(bool Degrees, int Zone, bool South, double UnitScale, bool DrawBlocks, bool Sad69 = false,
+    double EastMeters = 0, double NorthMeters = 0);
 
 internal enum GeoKind { Line, Point, Label }
 
@@ -31,6 +34,12 @@ internal sealed class CadMap
     public double MinLongitude { get; set; } = double.MaxValue;
 
     public double MaxLongitude { get; set; } = double.MinValue;
+
+    /// <summary>
+    /// Elements left out because they are not where the map is: legends, stamps and notes drawn near the origin or
+    /// far from the rest, which would otherwise land in the ocean or across the country.
+    /// </summary>
+    public int OutsideMap { get; set; }
 
     public (double Latitude, double Longitude) Center => ((MinLatitude + MaxLatitude) / 2, (MinLongitude + MaxLongitude) / 2);
 
@@ -64,10 +73,11 @@ internal static class CadMapBuilder
         var map = new CadMap();
         var centers = new Dictionary<string, CadPoint?>(StringComparer.OrdinalIgnoreCase);
         var transforms = new List<Transform>();
-        foreach (var entity in drawing.Model)
+        var (kept, outside) = OnTheMap(drawing, settings, layers);
+        map.OutsideMap = outside;
+        foreach (var entity in kept)
         {
-            if (layers.Contains(entity.Layer))
-                Emit(drawing, settings, map, centers, entity, transforms, entity.Layer, null, 0);
+            Emit(drawing, settings, map, centers, entity, transforms, entity.Layer, null, 0);
             if (map.Features.Count > MaxFeatures)
                 throw new AppException("O desenho tem elementos demais para um mapa (mais de um milhão). Desmarque camadas que não precisa.");
         }
@@ -111,6 +121,62 @@ internal static class CadMapBuilder
                 Add(map, settings, new GeoFeature(GeoKind.Label, layer, color, entity.Text, [(position.X, position.Y)]));
                 break;
         }
+    }
+
+    /// <summary>Kilometers from the middle of the drawing beyond which an element is not part of the map.</summary>
+    private const double MaxDistanceKm = 60;
+
+    /// <summary>
+    /// The elements of the chosen layers that belong on the map, and how many were left out. A drawing often has its
+    /// legend, stamp or notes at small coordinates near the origin, or a stray element far away: an element is left
+    /// out when its coordinates cannot be real ones (an easting outside the UTM zone, say), or when it is far from
+    /// where most of the drawing is.
+    /// </summary>
+    public static (List<CadEntity> Kept, int Outside) OnTheMap(CadDrawing drawing, CadGeoSettings settings, ISet<string> layers)
+    {
+        var centers = new Dictionary<string, CadPoint?>(StringComparer.OrdinalIgnoreCase);
+        var plausible = new List<(CadEntity Entity, CadPoint At)>();
+        var outside = 0;
+        foreach (var entity in drawing.Model)
+        {
+            if (!layers.Contains(entity.Layer) || entity.Points.Count == 0)
+                continue;
+            IReadOnlyList<CadPoint> points = entity.Kind == CadKind.Insert ? [MarkerOf(drawing, settings, entity, centers)] : entity.Points;
+            if (points.All(p => Plausible(settings, p)))
+                plausible.Add((entity, points[0]));
+            else
+                outside++;
+        }
+        if (plausible.Count == 0)
+            return ([], outside);
+
+        // The middle of the drawing: the median, which the few elements far away do not move.
+        var x = plausible.Select(p => p.At.X).Order().ElementAt(plausible.Count / 2);
+        var y = plausible.Select(p => p.At.Y).Order().ElementAt(plausible.Count / 2);
+        var limit = settings.Degrees ? MaxDistanceKm / 111.0 / settings.UnitScale : MaxDistanceKm * 1000 / settings.UnitScale;
+        var kept = new List<CadEntity>(plausible.Count);
+        foreach (var (entity, _) in plausible)
+        {
+            if (entity.Points.All(p => Math.Abs(p.X - x) <= limit && Math.Abs(p.Y - y) <= limit) || entity.Kind == CadKind.Insert
+                && Math.Abs(MarkerOf(drawing, settings, entity, centers).X - x) <= limit && Math.Abs(MarkerOf(drawing, settings, entity, centers).Y - y) <= limit)
+                kept.Add(entity);
+            else
+                outside++;
+        }
+        return (kept, outside);
+    }
+
+    /// <summary>False for coordinates that cannot be a place in the system chosen.</summary>
+    private static bool Plausible(CadGeoSettings settings, CadPoint point)
+    {
+        var px = point.X * settings.UnitScale;
+        var py = point.Y * settings.UnitScale;
+        if (!double.IsFinite(px) || !double.IsFinite(py))
+            return false;
+        if (settings.Degrees)
+            return px is >= -180 and <= 180 && py is >= -90 and <= 90 && (Math.Abs(px) > 0.5 || Math.Abs(py) > 0.5);
+        // A UTM zone is about 670 km wide around its 500 km false easting; northings go from 0 to 10,000 km.
+        return px is >= 100_000 and <= 900_000 && py is > 0 and < 10_000_000;
     }
 
     private static Transform TransformOf(CadDrawing drawing, CadEntity insert)
@@ -195,9 +261,16 @@ internal static class CadMapBuilder
     public static (double Latitude, double Longitude) ToLatLon(CadGeoSettings settings, double x, double y)
     {
         if (!settings.Degrees)
-            return Utm.ToLatLon(settings.Zone, settings.South, x * settings.UnitScale, y * settings.UnitScale, settings.Sad69);
+        {
+            return Utm.ToLatLon(settings.Zone, settings.South, x * settings.UnitScale + settings.EastMeters,
+                y * settings.UnitScale + settings.NorthMeters, settings.Sad69);
+        }
         var (lat, lon) = (y * settings.UnitScale, x * settings.UnitScale);
-        return settings.Sad69 ? Utm.Sad69ToSirgas(lat, lon) : (lat, lon);
+        if (settings.Sad69)
+            (lat, lon) = Utm.Sad69ToSirgas(lat, lon);
+        // A degree of latitude is about 111 km; one of longitude shrinks away from the equator.
+        return (lat + settings.NorthMeters / 111_320,
+            lon + settings.EastMeters / (111_320 * Math.Max(0.01, Math.Cos(lat * Math.PI / 180))));
     }
 
     private static int ColorOf(CadDrawing drawing, CadEntity entity, string layer, int? inherited)

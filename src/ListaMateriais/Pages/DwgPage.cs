@@ -20,6 +20,9 @@ internal sealed class DwgPage : Page
     private readonly ComboBox _hemisphere = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 80 };
     private readonly ComboBox _unit = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130 };
     private readonly ComboBox _datum = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 210 };
+    private readonly NumericUpDown _east = Offset();
+    private readonly NumericUpDown _north = Offset();
+    private readonly Button _align = Ui.Secondary(new Button { Text = "Acertar pelas ruas", AutoSize = true, Enabled = false, Padding = new Padding(8, 2, 8, 2), Margin = new Padding(14, 3, 0, 3) });
     private readonly CheckBox _blocks = new() { Text = "Desenhar também o conteúdo dos blocos (símbolos), não só um ponto em cada", AutoSize = true };
     private readonly ListView _layers = new()
     {
@@ -39,9 +42,12 @@ internal sealed class DwgPage : Page
     private bool _loading;
     private bool _busy;
     private bool _saysSad69;
+    private int _outside;
 
     public override string Title => "&DWG para KMZ";
     public override string Glyph => "";
+
+    private static NumericUpDown Offset() => new() { Minimum = -5000, Maximum = 5000, DecimalPlaces = 1, Width = 90 };
 
     /// <summary>The button Enter triggers while this page is showing.</summary>
     public Button MainButton => _generate;
@@ -79,7 +85,7 @@ internal sealed class DwgPage : Page
 
         SetContent(new Stack()
             .Title("DWG para KMZ", "Coloca um desenho do AutoCAD no mapa do Google Earth. Lê DWG do AutoCAD 2000 a 2018 " +
-                                   "(e DXF em texto) aqui mesmo, sem programas externos nem internet.")
+                                   "(e DXF em texto) aqui mesmo, sem programas externos.")
             .Add(_drop, bottom: 14)
             .Caption("Coordenadas do desenho")
             .Add(Stack.Flow(_utm, new Label { Text = "Zona:", AutoSize = true, Margin = new Padding(0, 7, 6, 0) }, _zone,
@@ -87,6 +93,11 @@ internal sealed class DwgPage : Page
             .Add(_degrees, bottom: 6)
             .Add(Stack.Flow(new Label { Text = "O desenho está em:", AutoSize = true, Margin = new Padding(0, 7, 6, 0) }, _unit,
                 new Label { Text = "Datum:", AutoSize = true, Margin = new Padding(12, 7, 6, 0) }, _datum), bottom: 4)
+            .Add(Stack.Flow(new Label { Text = "Ajuste fino, em metros:  para leste", AutoSize = true, Margin = new Padding(0, 7, 6, 0) }, _east,
+                new Label { Text = "para norte", AutoSize = true, Margin = new Padding(12, 7, 6, 0) }, _north, _align), bottom: 2)
+            .Add(Ui.Hint("Ao abrir um desenho, o programa procura no mapa (OpenStreetMap, pela internet) as ruas cujos nomes estão " +
+                         "escritos nele e move o desenho para cima delas. Também dá para medir com a régua do Google Earth e " +
+                         "preencher à mão (negativo vai para oeste ou sul). O valor fica guardado para este arquivo."), bottom: 4)
             .Add(Ui.Hint("Para o Brasil: São Paulo e a maior parte do Sudeste ficam na zona 23 Sul; o Rio Grande do Sul, na 22; " +
                          "o Nordeste, entre 23 e 25. Se o desenho cair no lugar errado, troque a zona."), bottom: 8)
             .Add(_where, bottom: 8)
@@ -96,7 +107,7 @@ internal sealed class DwgPage : Page
             .Add(_summary, top: 8)
             .Add(_generate, top: 10)
             .Add(_progress, top: 4)
-            .Add(Stack.Flow(_openOutput, _showOutput), top: 8), 760);
+            .Add(Stack.Flow(_openOutput, _showOutput), top: 8), 840);
 
         _drop.Activated += (_, _) => Browse();
         // The two options sit in different panels, so they are kept exclusive by hand.
@@ -126,6 +137,9 @@ internal sealed class DwgPage : Page
             if (!_loading)
                 ShowPlace();
         };
+        _east.ValueChanged += (_, _) => OffsetChanged();
+        _north.ValueChanged += (_, _) => OffsetChanged();
+        _align.Click += (_, _) => Align(userAsked: true);
         _generate.Click += (_, _) => Generate();
         _openOutput.Click += (_, _) => OpenOutput();
         _showOutput.Click += (_, _) =>
@@ -145,7 +159,8 @@ internal sealed class DwgPage : Page
     };
 
     private CadGeoSettings Settings => new(_degrees.Checked, ZoneNumber, _hemisphere.SelectedIndex == 0,
-        UnitScales[Math.Max(0, _unit.SelectedIndex)], _blocks.Checked, _datum.SelectedIndex == 1);
+        UnitScales[Math.Max(0, _unit.SelectedIndex)], _blocks.Checked, _datum.SelectedIndex == 1,
+        (double)_east.Value, (double)_north.Value);
 
     private HashSet<string> CheckedLayers =>
         [.. _layers.CheckedItems.Cast<ListViewItem>().Select(i => (string)i.Tag!)];
@@ -153,6 +168,76 @@ internal sealed class DwgPage : Page
     private void ShowMode()
     {
         _zone.Enabled = _hemisphere.Enabled = _utm.Checked;
+    }
+
+    private void OffsetChanged()
+    {
+        if (_loading || _path is null)
+            return;
+        Config.TrySave(() => Config.SaveDwgOffset(_path, (double)_east.Value, (double)_north.Value));
+        ShowPlace();
+    }
+
+    /// <summary>Moves the drawing onto the streets whose names it carries (see <see cref="StreetAligner"/>).</summary>
+    /// <param name="userAsked">False for the run on opening: it only reports in the place line, never with a dialog.</param>
+    private async void Align(bool userAsked)
+    {
+        if (_busy || _drawing is null || _path is null)
+            return;
+        var drawing = _drawing;
+        var path = _path;
+        var start = Settings;
+        var layers = CheckedLayers;
+        SetBusy(true, "Procurando as ruas...");
+        _align.Enabled = false;
+        var progress = new Progress<string>(text => _generate.Text = text);
+        string? message = null;
+        var ok = false;
+        try
+        {
+            using var geocoder = new NominatimGeocoder();
+            using var cancel = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+            var labels = await Task.Run(() => StreetAligner.Labels(drawing, start, layers));
+            var fit = labels.Count == 0 ? null : await StreetAligner.FindAsync(labels, geocoder, progress, cancel.Token);
+            if (fit is not null && !ReferenceEquals(drawing, _drawing))
+                return;
+            if (fit is null)
+            {
+                message = labels.Count == 0
+                    ? "O desenho não tem nomes de rua escritos (como \"Rua José da Silva\"), então a posição não pôde ser conferida pelo mapa."
+                    : "Não foi possível conferir a posição pelos nomes das ruas: poucas ruas do desenho estão no mapa, ou elas não concordam entre si.";
+            }
+            else
+            {
+                // Settings measure in UTM meters; the shift found is in meters on the ground, which is the same thing here.
+                _east.Value = Math.Clamp((decimal)Math.Round(start.EastMeters + fit.EastMeters, 1), _east.Minimum, _east.Maximum);
+                _north.Value = Math.Clamp((decimal)Math.Round(start.NorthMeters + fit.NorthMeters, 1), _north.Minimum, _north.Maximum);
+                Config.TrySave(() => Config.SaveDwgOffset(path, (double)_east.Value, (double)_north.Value));
+                var moved = Math.Sqrt(fit.EastMeters * fit.EastMeters + fit.NorthMeters * fit.NorthMeters);
+                message = moved < 3
+                    ? $"Posição conferida pelos nomes de {fit.Streets} ruas: o desenho já estava sobre elas."
+                    : $"Posição acertada pelos nomes de {fit.Streets} ruas: o desenho foi movido {moved:N0} m " +
+                      $"({fit.EastMeters:+0;-0} m para leste, {fit.NorthMeters:+0;-0} m para norte). Os nomes ficaram, em geral, a {fit.MedianMeters:N0} m da rua.";
+                ok = true;
+            }
+        }
+        catch (Exception e) when (e is HttpRequestException or GeocoderRefusedException or OperationCanceledException)
+        {
+            Trace.TraceWarning("Falha ao conferir a posição pelas ruas: {0}", e.Message);
+            message = "Não foi possível conferir a posição pelos nomes das ruas (sem internet ou o serviço de mapas não respondeu).";
+        }
+        finally
+        {
+            SetBusy(false);
+            _align.Enabled = _drawing is not null;
+        }
+        ShowPlace();
+        if (message is not null)
+        {
+            _where.Text += Environment.NewLine + message;
+            if (userAsked && !ok)
+                Dialogs.Warn(this, "Posição não conferida", message);
+        }
     }
 
     private void OptionsChanged()
@@ -219,8 +304,15 @@ internal sealed class DwgPage : Page
         _saysSad69 = drawing.MentionsSad69();
         _loading = true;
         _datum.SelectedIndex = _saysSad69 ? 1 : 0;
+        var (east, north) = Config.LoadDwgOffset(path);
+        _east.Value = Math.Clamp((decimal)east, _east.Minimum, _east.Maximum);
+        _north.Value = Math.Clamp((decimal)north, _north.Minimum, _north.Maximum);
         _loading = false;
         FillLayers();
+        _align.Enabled = true;
+        // A drawing already adjusted keeps its adjustment; a new one is put on its streets right away.
+        if (east == 0 && north == 0)
+            Align(userAsked: false);
     }
 
     private void FillLayers()
@@ -255,7 +347,9 @@ internal sealed class DwgPage : Page
         var settings = Settings;
         double minX = double.MaxValue, maxX = double.MinValue, minY = double.MaxValue, maxY = double.MinValue;
         var centers = new Dictionary<string, CadPoint?>(StringComparer.OrdinalIgnoreCase);
-        foreach (var entity in _drawing.Model.Where(e => layers.Contains(e.Layer)))
+        var (onTheMap, outside) = CadMapBuilder.OnTheMap(_drawing, settings, layers);
+        _outside = outside;
+        foreach (var entity in onTheMap)
         {
             // Block references count where they show on the map, which is not always where they are inserted.
             IReadOnlyList<CadPoint> points = entity.Kind == CadKind.Insert
@@ -315,6 +409,8 @@ internal sealed class DwgPage : Page
         var notes = new List<string>();
         if (_drawing.Skipped > 0)
             notes.Add($"{_drawing.Skipped:N0} elemento(s) de tipos que o programa ainda não desenha (hachuras, cotas, chamadas com seta, sólidos 3D) ficam de fora.");
+        if (_outside > 0)
+            notes.Add($"{_outside:N0} elemento(s) fora da área do mapa (legenda, carimbo ou notas desenhados longe das coordenadas reais) ficam de fora.");
         if (_drawing.Unreadable > 0)
             notes.Add($"{_drawing.Unreadable:N0} objeto(s) do arquivo não puderam ser lidos.");
         _summary.Text = string.Join("\n", notes);

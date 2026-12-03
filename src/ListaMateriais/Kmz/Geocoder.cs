@@ -155,6 +155,32 @@ internal sealed class NominatimGeocoder : IGeocoder, IDisposable
         }
     }
 
+    /// <summary>
+    /// Asks the service directly ("search" or "reverse") and returns the JSON, keeping to its rules like every other search.
+    /// </summary>
+    /// <exception cref="HttpRequestException">The service could not be reached.</exception>
+    /// <exception cref="GeocoderRefusedException">The service refuses to answer.</exception>
+    public async Task<string> AskRawAsync(string endpoint, IEnumerable<(string Key, string Value)> parameters, CancellationToken cancel)
+    {
+        var uri = new UriBuilder(new Uri(Search, endpoint))
+        {
+            Query = string.Join('&', parameters.Select(p => $"{Uri.EscapeDataString(p.Key)}={Uri.EscapeDataString(p.Value)}")),
+        }.Uri;
+        for (var attempt = 0; ; attempt++)
+        {
+            using var response = await SendAsync(uri, cancel).ConfigureAwait(false);
+            if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable && attempt == 0)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(_spacing == TimeSpan.Zero ? 0 : 10), cancel).ConfigureAwait(false);
+                continue;
+            }
+            if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable or HttpStatusCode.Forbidden)
+                throw new GeocoderRefusedException("O serviço de mapas não está aceitando buscas agora. Tente mais tarde.");
+            response.EnsureSuccessStatusCode();
+            return await response.Content.ReadAsStringAsync(cancel).ConfigureAwait(false);
+        }
+    }
+
     private async Task<HttpResponseMessage> SendAsync(Uri uri, CancellationToken cancel)
     {
         await Gate.WaitAsync(cancel).ConfigureAwait(false);
