@@ -437,3 +437,59 @@ public class StreetAlignerTests
     public void ReadsStreetNamesFromTheLabels(string text, string? expected) =>
         Assert.Equal(expected, StreetAligner.StreetName(text));
 }
+
+public class LocalPlacerTests
+{
+    // A little town: a curved main road, a few cross streets, and one far off.
+    private static readonly List<List<(double X, double Y)>> Roads =
+    [
+        [.. Enumerable.Range(0, 60).Select(i => (i * 40.0 - 1200, 300 * Math.Sin(i / 9.0)))],
+        [(-800, -600), (-760, 500)],
+        [(-200, -500), (-150, 700), (-100, 900)],
+        [(300, -700), (420, 400)],
+        [(900, -300), (1000, 600)],
+        [(-1200, 800), (1200, 820)],
+        [(3000, 3000), (3500, 3100)],
+    ];
+
+    [Fact]
+    public void TurnsAndMovesADrawingWithoutCoordinatesOntoTheStreets()
+    {
+        // The drawing is the town turned 37° clockwise, moved, and drawn near the origin; with lines both sides of each street.
+        const double angle = 37;
+        var (c, s) = (Math.Cos(-angle * Math.PI / 180), Math.Sin(-angle * Math.PI / 180));
+        var drawn = new List<(double X, double Y)>();
+        foreach (var (x, y) in LocalPlacer.Densify(Roads[..6], 2))
+        {
+            foreach (var side in new[] { -5.0, 5.0 })
+            {
+                var (px, py) = (x + side * 0.6 - 250, y + side * 0.8 + 140);
+                drawn.Add((px * c - py * s + 2000, px * s + py * c + 1500));
+            }
+        }
+
+        var fit = LocalPlacer.Fit(drawn, -23, -45.5, Roads, Roads, double.MaxValue, "", CancellationToken.None);
+
+        Assert.InRange(fit.Place.Rotation, angle - 0.3, angle + 0.3);
+        Assert.True(fit.OnStreets > 0.5, $"{fit.OnStreets}");
+        // A point of the drawing lands back on the town.
+        var (r, q) = (Math.Cos(fit.Place.Rotation * Math.PI / 180), Math.Sin(fit.Place.Rotation * Math.PI / 180));
+        var (dx, dy) = (-250.0 * c - 140 * s + 2000, -250 * s + 140 * c + 1500); // where the town's (0, 0) went, less the side shift
+        var (mx, my) = (dx * r - dy * q + fit.EastMeters, dx * q + dy * r + fit.NorthMeters);
+        Assert.InRange(mx, -3, 3);
+        Assert.InRange(my, -3, 3);
+    }
+}
+
+public class PastedPointTests
+{
+    [Theory]
+    [InlineData("-23.0251, -45.5612", -23.0251, -45.5612)]
+    [InlineData("-23,0251 -45,5612", -23.0251, -45.5612)]
+    [InlineData("https://www.google.com/maps/@-23.0251,-45.5612,17z", -23.0251, -45.5612)]
+    public void ReadsThePointAsGoogleMapsGivesIt(string text, double lat, double lon) =>
+        Assert.Equal((lat, lon), ListaMateriais.Pages.DwgPage.ParsePoint(text));
+
+    [Fact]
+    public void RefusesTextThatIsNoPoint() => Assert.Null(ListaMateriais.Pages.DwgPage.ParsePoint("Taubaté"));
+}
