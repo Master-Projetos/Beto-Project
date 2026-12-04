@@ -446,6 +446,25 @@ internal static partial class Config
     public static void SaveDwgOffset(string drawing, double east, double north) =>
         Write(OffsetKey(drawing), string.Create(CultureInfo.InvariantCulture, $"{east};{north}"));
 
+    /// <summary>Where a drawing without real coordinates was put on the map; null when it was not.</summary>
+    public static Cad.LocalFit? LoadDwgPlace(string drawing)
+    {
+        var saved = Read<string?>("dwgPlace:" + Path.GetFileName(drawing).ToUpperInvariant(), null)?.Split(';');
+        if (saved is not { Length: 6 })
+            return null;
+        var values = new double[5];
+        for (var i = 0; i < 5; i++)
+        {
+            if (!double.TryParse(saved[i], NumberStyles.Float, CultureInfo.InvariantCulture, out values[i]))
+                return null;
+        }
+        return new Cad.LocalFit(new Cad.LocalPlace(values[0], values[1], values[2]), values[3], values[4], double.NaN, saved[5]);
+    }
+
+    public static void SaveDwgPlace(string drawing, Cad.LocalFit place) =>
+        Write("dwgPlace:" + Path.GetFileName(drawing).ToUpperInvariant(), string.Create(CultureInfo.InvariantCulture,
+            $"{place.Place.Latitude};{place.Place.Longitude};{place.Place.Rotation};{place.EastMeters};{place.NorthMeters};{place.Street.Replace(';', ',')}"));
+
     private static string OffsetKey(string drawing) => "dwgOffset:" + Path.GetFileName(drawing).ToUpperInvariant();
 
     /// <summary>How the last map check was made: join distance and longest span, in meters, and whether spans are checked.</summary>

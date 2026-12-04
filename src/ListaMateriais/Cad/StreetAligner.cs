@@ -13,7 +13,8 @@ internal sealed record StreetLabel(string Name, double Latitude, double Longitud
 /// <param name="Streets">How many different streets agreed.</param>
 /// <param name="Labels">How many street names ended up on their street.</param>
 /// <param name="MedianMeters">Typical distance left between a name and its street.</param>
-internal sealed record StreetFit(double EastMeters, double NorthMeters, int Streets, int Labels, double MedianMeters);
+/// <param name="Snapped">True when the lines of the drawing were fitted onto the streets of the map, to the meter.</param>
+internal sealed record StreetFit(double EastMeters, double NorthMeters, int Streets, int Labels, double MedianMeters, bool Snapped = false);
 
 /// <summary>
 /// Puts a drawing on its streets: the names of the streets written in it are looked up on OpenStreetMap, and the
@@ -99,16 +100,15 @@ internal static partial class StreetAligner
     /// on both sides, so the shift that puts the most of them close to the street lines, within some 40 m, is the exact
     /// one. Names are written beside the street, which leaves them a few meters off; the lines are not.
     /// </summary>
-    public static StreetFit Snap(StreetFit fit, IReadOnlyList<(double Lat, double Lon)> lines,
-        IReadOnlyDictionary<string, List<List<(double Lat, double Lon)>>> streets)
+    public static StreetFit Snap(StreetFit fit, IReadOnlyList<(double Lat, double Lon)> lines, IReadOnlyList<List<(double Lat, double Lon)>> roads)
     {
-        if (lines.Count == 0 || streets.Count == 0)
+        if (lines.Count == 0 || roads.Count == 0)
             return fit;
         var lat0 = Median(lines.Select(p => p.Lat));
         var lon0 = Median(lines.Select(p => p.Lon));
         var cos = Math.Cos(lat0 * Math.PI / 180);
         (double X, double Y) Local(double lat, double lon) => ((lon - lon0) * MetersPerDegree * cos, (lat - lat0) * MetersPerDegree);
-        var segments = streets.Values.SelectMany(s => s)
+        var segments = roads
             .SelectMany(line => line.Zip(line.Skip(1), (a, b) => (Local(a.Lat, a.Lon), Local(b.Lat, b.Lon)))).ToList();
 
         // Only the points near a street once moved by the names: lines across the blocks say nothing.
@@ -161,7 +161,7 @@ internal static partial class StreetAligner
                 }
             }
         }
-        return fit with { EastMeters = fit.EastMeters + bx, NorthMeters = fit.NorthMeters + by };
+        return fit with { EastMeters = fit.EastMeters + bx, NorthMeters = fit.NorthMeters + by, Snapped = true };
 
         double Nearest(double x, double y)
         {
@@ -198,15 +198,36 @@ internal static partial class StreetAligner
     public static async Task<StreetFit?> FindAsync(IReadOnlyList<StreetLabel> labels, IReadOnlyList<(double Lat, double Lon)> lines,
         NominatimGeocoder geocoder, IProgress<string>? progress, CancellationToken cancel)
     {
-        if (labels.Count == 0)
-            return null;
+        StreetFit? fit = null;
+        var streets = new Dictionary<string, List<List<(double Lat, double Lon)>>>();
+        if (labels.Count > 0)
+            fit = await ByNamesAsync(labels, streets, geocoder, progress, cancel).ConfigureAwait(false);
+
+        // Then every street of the map around the drawing, to fit its lines onto them; this also checks a drawing
+        // without street names, within some 40 m of where it is.
+        var start = fit ?? new StreetFit(0, 0, 0, 0, double.NaN);
+        if (lines.Count > 0)
+        {
+            progress?.Report("Baixando as ruas da região...");
+            var roads = await RoadsAsync(lines, start, cancel).ConfigureAwait(false);
+            if (roads.Count == 0)
+                roads = [.. streets.Values.SelectMany(s => s)];
+            var snapped = Snap(start, lines, roads);
+            if (snapped.Snapped)
+                return snapped;
+        }
+        return fit;
+    }
+
+    private static async Task<StreetFit?> ByNamesAsync(IReadOnlyList<StreetLabel> labels, Dictionary<string, List<List<(double Lat, double Lon)>>> streets,
+        NominatimGeocoder geocoder, IProgress<string>? progress, CancellationToken cancel)
+    {
         var centerLat = Median(labels.Select(l => l.Latitude));
         var centerLon = Median(labels.Select(l => l.Longitude));
         var (city, state) = await PlaceAsync(geocoder, centerLat, centerLon, cancel).ConfigureAwait(false);
 
         // The names written most often first: they are the streets the drawing is about.
         var names = labels.GroupBy(l => l.Name).OrderByDescending(g => g.Count()).Select(g => g.Key).Take(25).ToList();
-        var streets = new Dictionary<string, List<List<(double Lat, double Lon)>>>();
         for (var i = 0; i < names.Count; i++)
         {
             progress?.Report($"Procurando as ruas no mapa... {i + 1} de {names.Count}");
@@ -214,8 +235,76 @@ internal static partial class StreetAligner
             if (found.Count > 0)
                 streets[names[i]] = found;
         }
-        var fit = Solve(labels, streets, SearchMeters);
-        return fit is null ? null : Snap(fit, lines, streets);
+        return Solve(labels, streets, SearchMeters);
+    }
+
+    private static readonly string[] Overpass =
+    [
+        "https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+    ];
+
+    private static readonly HttpClient Http = CreateHttp();
+
+    private static HttpClient CreateHttp()
+    {
+        var http = new HttpClient { Timeout = TimeSpan.FromSeconds(25) };
+        http.DefaultRequestHeaders.UserAgent.Add(new System.Net.Http.Headers.ProductInfoHeaderValue("ListaMateriais-Geocoder", Updater.Current.ToString()));
+        return http;
+    }
+
+    /// <summary>Every street, road and path of OpenStreetMap around the drawing; empty when no server answers.</summary>
+    private static async Task<List<List<(double Lat, double Lon)>>> RoadsAsync(IReadOnlyList<(double Lat, double Lon)> lines, StreetFit shift,
+        CancellationToken cancel)
+    {
+        var cos = Math.Cos(lines[0].Lat * Math.PI / 180);
+        var dLat = shift.NorthMeters / MetersPerDegree;
+        var dLon = shift.EastMeters / (MetersPerDegree * cos);
+        var lats = lines.Select(p => p.Lat + dLat).Order().ToList();
+        var lons = lines.Select(p => p.Lon + dLon).Order().ToList();
+        // The bulk of the drawing, a little wider; stray far lines would ask for half a state.
+        var margin = 150 / MetersPerDegree;
+        var (south, north) = (lats[lats.Count / 200] - margin, lats[lats.Count - 1 - lats.Count / 200] + margin);
+        var (west, east) = (lons[lons.Count / 200] - margin / cos, lons[lons.Count - 1 - lons.Count / 200] + margin / cos);
+        return await RoadsAsync(south, west, north, east, cancel).ConfigureAwait(false);
+    }
+
+    /// <summary>Every street, road and path of OpenStreetMap in the box; empty when no server answers.</summary>
+    internal static async Task<List<List<(double Lat, double Lon)>>> RoadsAsync(double south, double west, double north, double east,
+        CancellationToken cancel)
+    {
+        if (north - south > 0.15 || east - west > 0.15)
+            return [];
+        var query = string.Create(CultureInfo.InvariantCulture,
+            $"[out:json][timeout:60];way[\"highway\"]({south:0.######},{west:0.######},{north:0.######},{east:0.######});out geom;");
+        foreach (var server in Overpass)
+        {
+            try
+            {
+                using var content = new FormUrlEncodedContent([new KeyValuePair<string, string>("data", query)]);
+                using var response = await Http.PostAsync(new Uri(server), content, cancel).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                    continue;
+                var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(cancel).ConfigureAwait(false));
+                var roads = new List<List<(double Lat, double Lon)>>();
+                foreach (var way in (json?["elements"] as JsonArray ?? []).OfType<JsonObject>())
+                {
+                    var road = (way["geometry"] as JsonArray ?? []).OfType<JsonObject>()
+                        .Select(p => (p["lat"]!.GetValue<double>(), p["lon"]!.GetValue<double>())).ToList();
+                    if (road.Count >= 2)
+                        roads.Add(road);
+                }
+                if (roads.Count > 0)
+                    return roads;
+            }
+            catch (Exception e) when (e is HttpRequestException or System.Text.Json.JsonException or InvalidOperationException
+                                          or FormatException or NullReferenceException
+                                          || e is TaskCanceledException && !cancel.IsCancellationRequested)
+            {
+                Trace.TraceWarning("Servidor de ruas {0} falhou: {1}", server, e.Message);
+            }
+        }
+        return [];
     }
 
     /// <summary>
@@ -334,7 +423,7 @@ internal static partial class StreetAligner
         }
     }
 
-    private static double ToSegment(double px, double py, (double X, double Y) a, (double X, double Y) b)
+    internal static double ToSegment(double px, double py, (double X, double Y) a, (double X, double Y) b)
     {
         var (dx, dy) = (b.X - a.X, b.Y - a.Y);
         var length = dx * dx + dy * dy;
@@ -343,7 +432,7 @@ internal static partial class StreetAligner
         return Math.Sqrt(ex * ex + ey * ey);
     }
 
-    private static double Median(IEnumerable<double> values)
+    internal static double Median(IEnumerable<double> values)
     {
         var sorted = values.Order().ToList();
         return sorted.Count == 0 ? 0 : sorted.Count % 2 == 1 ? sorted[sorted.Count / 2] : (sorted[sorted.Count / 2 - 1] + sorted[sorted.Count / 2]) / 2;
@@ -400,7 +489,7 @@ internal static partial class StreetAligner
         return lines;
     }
 
-    private static IEnumerable<List<(double Lat, double Lon)>> Lines(JsonObject shape)
+    internal static IEnumerable<List<(double Lat, double Lon)>> Lines(JsonObject shape)
     {
         var coordinates = shape["coordinates"];
         return shape["type"]?.GetValue<string>() switch

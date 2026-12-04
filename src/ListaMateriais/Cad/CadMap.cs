@@ -9,8 +9,18 @@ namespace ListaMateriais.Cad;
 /// <param name="Sad69">The drawing is in the old SAD 69 datum, and is moved to SIRGAS 2000.</param>
 /// <param name="EastMeters">Moves the whole drawing to the east (negative: west), for one that is off the streets.</param>
 /// <param name="NorthMeters">Moves the whole drawing to the north (negative: south).</param>
+/// <param name="Place">
+/// For a drawing without real coordinates (drawn near the origin), where it was found to be on the map; null for one in
+/// UTM or degrees.
+/// </param>
 internal sealed record CadGeoSettings(bool Degrees, int Zone, bool South, double UnitScale, bool DrawBlocks, bool Sad69 = false,
-    double EastMeters = 0, double NorthMeters = 0);
+    double EastMeters = 0, double NorthMeters = 0, LocalPlace? Place = null);
+
+/// <summary>
+/// Puts a drawing without real coordinates on the map: its point (0, 0) goes to <see cref="Latitude"/>,
+/// <see cref="Longitude"/>, and it is turned <see cref="Rotation"/> degrees counterclockwise around it.
+/// </summary>
+internal sealed record LocalPlace(double Latitude, double Longitude, double Rotation);
 
 internal enum GeoKind { Line, Point, Label }
 
@@ -173,6 +183,8 @@ internal static class CadMapBuilder
         var py = point.Y * settings.UnitScale;
         if (!double.IsFinite(px) || !double.IsFinite(py))
             return false;
+        if (settings.Place is not null)
+            return Math.Abs(px) < 1_000_000 && Math.Abs(py) < 1_000_000;
         if (settings.Degrees)
             return px is >= -180 and <= 180 && py is >= -90 and <= 90 && (Math.Abs(px) > 0.5 || Math.Abs(py) > 0.5);
         // A UTM zone is about 670 km wide around its 500 km false easting; northings go from 0 to 10,000 km.
@@ -260,6 +272,16 @@ internal static class CadMapBuilder
     /// <summary>A point of the drawing in degrees of latitude and longitude.</summary>
     public static (double Latitude, double Longitude) ToLatLon(CadGeoSettings settings, double x, double y)
     {
+        if (settings.Place is { } place)
+        {
+            var (cos, sin) = (Math.Cos(place.Rotation * Math.PI / 180), Math.Sin(place.Rotation * Math.PI / 180));
+            var (px, py) = (x * settings.UnitScale, y * settings.UnitScale);
+            var east = px * cos - py * sin + settings.EastMeters;
+            var north = px * sin + py * cos + settings.NorthMeters;
+            // A few kilometers around the point: the earth is flat enough there for meters to degrees directly.
+            return (place.Latitude + north / 111_320,
+                place.Longitude + east / (111_320 * Math.Cos(place.Latitude * Math.PI / 180)));
+        }
         if (!settings.Degrees)
         {
             return Utm.ToLatLon(settings.Zone, settings.South, x * settings.UnitScale + settings.EastMeters,
