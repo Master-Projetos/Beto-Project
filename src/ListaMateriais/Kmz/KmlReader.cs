@@ -17,7 +17,8 @@ internal readonly record struct GeoPoint(double Latitude, double Longitude);
 /// </summary>
 /// <param name="Folder">Folder names from the top, joined by " / "; empty at the top of the document.</param>
 /// <param name="Color">The color the original map used for it; null when it had none of its own.</param>
-internal sealed record MapFeature(string Name, string Folder, FeatureKind Kind, IReadOnlyList<GeoPoint> Points, Color? Color);
+/// <param name="Width">Thickness of the line on the original map; 1, the KML default, when it gave none.</param>
+internal sealed record MapFeature(string Name, string Folder, FeatureKind Kind, IReadOnlyList<GeoPoint> Points, Color? Color, double Width = 1);
 
 /// <summary>The drawings of a map file, and how many parts of it were left out because they are not drawings.</summary>
 internal sealed record MapContent(string Title, IReadOnlyList<MapFeature> Features, int Skipped);
@@ -89,13 +90,13 @@ internal static class KmlReader
 
     // ---- Styles --------------------------------------------------------------------------------
 
-    /// <summary>The colors a style draws with: lines, area fill and icon.</summary>
-    private sealed record StyleColors(Color? Line, Color? Fill, Color? Icon)
+    /// <summary>The colors a style draws with (lines, area fill and icon) and the thickness of its lines.</summary>
+    private sealed record StyleColors(Color? Line, Color? Fill, Color? Icon, double? Width)
     {
-        public static readonly StyleColors None = new(null, null, null);
+        public static readonly StyleColors None = new(null, null, null, null);
 
         /// <summary>The colors of <paramref name="over"/>, falling back to these where it has none.</summary>
-        public StyleColors With(StyleColors over) => new(over.Line ?? Line, over.Fill ?? Fill, over.Icon ?? Icon);
+        public StyleColors With(StyleColors over) => new(over.Line ?? Line, over.Fill ?? Fill, over.Icon ?? Icon, over.Width ?? Width);
     }
 
     /// <summary>Every shared style of the document by id, with style maps resolved to their normal look.</summary>
@@ -131,7 +132,13 @@ internal static class KmlReader
     private static StyleColors StyleOf(XElement style) => new(
         ColorOf(Child(style, "LineStyle")),
         Child(style, "PolyStyle") is { } poly && Text(Child(poly, "fill"))?.Trim() is not ("0" or "false") ? ColorOf(poly) : null,
-        ColorOf(Child(style, "IconStyle")));
+        ColorOf(Child(style, "IconStyle")),
+        WidthOf(Child(style, "LineStyle")));
+
+    /// <summary>Rounded to two decimals, so 2 and 2.0000001 are the same thickness.</summary>
+    private static double? WidthOf(XElement? lineStyle) =>
+        double.TryParse(Text(Child(lineStyle, "width")), NumberStyles.Float, CultureInfo.InvariantCulture, out var width)
+        && double.IsFinite(width) && width >= 0 ? Math.Round(width, 2) : null;
 
     private static Color? ColorOf(XElement? substyle) =>
         Text(Child(substyle, "color")) is { } text ? ParseColor(text) : null;
@@ -208,7 +215,7 @@ internal static class KmlReader
             case "LineString":
             case "LinearRing":
                 if (Coordinates(geometry) is { Count: >= 2 } line)
-                    features.Add(new MapFeature(name, folder, FeatureKind.Line, line, colors.Line));
+                    features.Add(new MapFeature(name, folder, FeatureKind.Line, line, colors.Line, colors.Width ?? 1));
                 break;
             case "Polygon":
                 var outer = geometry.Elements().FirstOrDefault(e => e.Name.LocalName == "outerBoundaryIs");
@@ -225,7 +232,7 @@ internal static class KmlReader
                 var track = geometry.Elements().Where(e => e.Name.LocalName == "coord")
                     .Select(e => Point(e.Value, ' ')).OfType<GeoPoint>().ToList();
                 if (track.Count >= 2)
-                    features.Add(new MapFeature(name, folder, FeatureKind.Line, track, colors.Line));
+                    features.Add(new MapFeature(name, folder, FeatureKind.Line, track, colors.Line, colors.Width ?? 1));
                 break;
         }
     }
