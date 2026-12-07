@@ -24,7 +24,7 @@ internal sealed class DwgPage : Page
     private readonly NumericUpDown _east = Offset();
     private readonly NumericUpDown _north = Offset();
     private readonly Button _align = Ui.Secondary(new Button { Text = "Acertar pelas ruas", AutoSize = true, Enabled = false, Padding = new Padding(8, 2, 8, 2), Margin = new Padding(14, 3, 0, 3) });
-    private readonly TextBox _near = new() { Width = 260, PlaceholderText = "ex.: -23.0251, -45.5612" };
+    private readonly TextBox _near = new() { Width = 320, PlaceholderText = "ex.: -23.0251, -45.5612 ou Parque das Fontes, Tremembé" };
     private readonly Button _placeNear = Ui.Secondary(new Button { Text = "Posicionar", AutoSize = true, Padding = new Padding(8, 2, 8, 2), Margin = new Padding(8, 3, 0, 3) });
     private readonly FlowLayoutPanel _nearRow;
     private readonly CheckBox _blocks = new() { Text = "Desenhar também o conteúdo dos blocos (símbolos), não só um ponto em cada", AutoSize = true };
@@ -52,17 +52,20 @@ internal sealed class DwgPage : Page
     private bool _local;
     private LocalFit? _place;
 
-    public override string Title => "&DWG para KMZ";
-    public override string Glyph => "";
+    // What was corrected in the choices for this drawing, to tell the user.
+    private string _corrected = string.Empty;
 
-    private static NumericUpDown Offset() => new() { Minimum = -5000, Maximum = 5000, DecimalPlaces = 1, Width = 90 };
+    public override string Title => "&DWG para KMZ";
+    public override string Glyph => "\uE81E";
+
+    private static NumericUpDown Offset() => new() { Minimum = -50000, Maximum = 50000, DecimalPlaces = 1, Width = 90 };
 
     /// <summary>The button Enter triggers while this page is showing.</summary>
     public Button MainButton => _generate;
 
     public DwgPage()
     {
-        _nearRow = Stack.Flow(new Label { Text = "Ponto perto da obra (cole do Google Maps):", AutoSize = true, Margin = new Padding(0, 7, 6, 0) },
+        _nearRow = Stack.Flow(new Label { Text = "Ponto, bairro ou endereço da obra:", AutoSize = true, Margin = new Padding(0, 7, 6, 0) },
             _near, _placeNear);
         _nearRow.Visible = false;
         var (degrees, zone, south, unit, drawBlocks) = Config.LoadDwgOptions();
@@ -153,18 +156,34 @@ internal sealed class DwgPage : Page
         _north.ValueChanged += (_, _) => OffsetChanged();
         _align.Click += (_, _) =>
         {
+            if (_busy || _drawing is null)
+                return;
+            Detect(_drawing);
             if (_local)
                 PlaceLocal(userAsked: true, near: null);
             else
-                Align(userAsked: true);
+                Align(userAsked: true, near: null);
         };
-        _placeNear.Click += (_, _) =>
+        _placeNear.Click += async (_, _) =>
         {
-            if (ParsePoint(_near.Text) is { } point)
+            if (string.IsNullOrWhiteSpace(_near.Text) || _busy)
+                return;
+            // A point pasted from Google Maps, or a neighborhood / address looked up in OpenStreetMap.
+            var point = ParsePoint(_near.Text) ?? await LookUpAsync(_near.Text.Trim());
+            if (point is null)
+            {
+                Dialogs.Warn(this, "Lugar não encontrado", "O OpenStreetMap não achou esse lugar. Escreva o bairro e a cidade " +
+                                                           "(por exemplo \"Parque das Fontes, Tremembé\") ou cole um ponto do Google Maps.");
+                return;
+            }
+            if (_busy || _drawing is null)
+                return;
+            Detect(_drawing);
+            // With coordinates, by the names of its streets there first; else turned and fitted onto the streets there.
+            if (_local)
                 PlaceLocal(userAsked: true, point);
             else
-                Dialogs.Warn(this, "Ponto não reconhecido", "Cole a latitude e a longitude, como o Google Maps copia ao clicar com o botão " +
-                                                            "direito no mapa (por exemplo \"-23.0251, -45.5612\"), ou o link do Google Maps.");
+                Align(userAsked: true, point);
         };
         _generate.Click += (_, _) => Generate();
         _openOutput.Click += (_, _) => OpenOutput();
@@ -187,9 +206,32 @@ internal sealed class DwgPage : Page
     private CadGeoSettings Settings => _place is { } place
         ? new(false, ZoneNumber, true, UnitScales[Math.Max(0, _unit.SelectedIndex)], _blocks.Checked, false,
             place.EastMeters + (double)_east.Value, place.NorthMeters + (double)_north.Value, place.Place)
-        : new(_degrees.Checked, ZoneNumber, _hemisphere.SelectedIndex == 0,
+        : OwnSettings;
+
+    /// <summary>The coordinates of the drawing itself, whatever place it was put in.</summary>
+    private CadGeoSettings OwnSettings => new(_degrees.Checked, ZoneNumber, _hemisphere.SelectedIndex == 0,
             UnitScales[Math.Max(0, _unit.SelectedIndex)], _blocks.Checked, _datum.SelectedIndex == 1,
-            (double)_east.Value, (double)_north.Value);
+            _place is null ? (double)_east.Value : 0, _place is null ? (double)_north.Value : 0);
+
+    /// <summary>
+    /// Corrects the choices that cannot be right for this drawing (degrees or UTM, the unit), left from the last one or
+    /// chosen by mistake, and sees whether it has real coordinates.
+    /// </summary>
+    private void Detect(CadDrawing drawing)
+    {
+        var loading = _loading;
+        _loading = true;
+        var all = drawing.Model.Select(e => e.Layer).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var before = (_degrees.Checked, _unit.SelectedIndex);
+        var degrees = LocalPlacer.InDegrees(drawing);
+        (degrees ? _degrees : _utm).Checked = true;
+        _unit.SelectedIndex = degrees ? 0 : Math.Max(0, Array.IndexOf(UnitScales, LocalPlacer.GuessUnit(drawing, OwnSettings, all, UnitScales)));
+        _local = LocalPlacer.HasNoCoordinates(drawing, OwnSettings, all);
+        if (before != (_degrees.Checked, _unit.SelectedIndex))
+            _corrected = $"Corrigido automaticamente: o desenho está em {(degrees ? "graus" : _unit.Text.ToLowerInvariant())}.";
+        ShowMode();
+        _loading = loading;
+    }
 
     /// <summary>"-23.0251, -45.5612", "-23,0251 -45,5612" or a Google Maps link ("...@-23.0251,-45.5612,17z").</summary>
     internal static (double Lat, double Lon)? ParsePoint(string text)
@@ -214,7 +256,7 @@ internal sealed class DwgPage : Page
             return;
         var drawing = _drawing;
         var path = _path;
-        var start = Settings with { Place = null };
+        var start = OwnSettings;
         var layers = CheckedLayers;
         SetBusy(true, "Procurando o lugar do desenho...");
         _align.Enabled = _placeNear.Enabled = false;
@@ -224,24 +266,32 @@ internal sealed class DwgPage : Page
         try
         {
             using var geocoder = new NominatimGeocoder();
-            using var cancel = new CancellationTokenSource(TimeSpan.FromMinutes(4));
+            using var cancel = new CancellationTokenSource(TimeSpan.FromMinutes(6));
             var fit = await LocalPlacer.FindAsync(drawing, start, layers, geocoder, progress, cancel.Token, near);
             if (!ReferenceEquals(drawing, _drawing))
                 return;
-            if (fit is null)
+            if (fit is null && near is not null)
+            {
+                message = "As camadas marcadas não têm linhas suficientes para posicionar o desenho com a unidade escolhida. " +
+                          "Confira \"O desenho está em\" e marque a camada das ruas.";
+            }
+            else if (fit is null)
             {
                 message = "Este desenho não tem coordenadas reais (foi desenhado perto do ponto 0,0) e a rua escrita nele não está no mapa " +
-                          "(OpenStreetMap). Cole abaixo um ponto perto da obra, copiado do Google Maps, e clique em Posicionar.";
+                          "(OpenStreetMap). Escreva abaixo o bairro da obra (ou cole um ponto do Google Maps) e clique em Posicionar.";
             }
             else
             {
+                // The fine adjustment was for where it was before.
+                SetOffset(path, 0, 0);
                 _place = fit;
                 Config.TrySave(() => Config.SaveDwgPlace(path, fit));
                 message = double.IsNaN(fit.OnStreets)
-                    ? "Desenho colocado com o meio no ponto informado, sem girar: o mapa não tem ruas ali para encaixá-lo. " +
-                      "Acerte com o ajuste fino, se preciso."
-                    : $"Desenho sem coordenadas posicionado {(fit.Street.Length > 0 ? $"pela {fit.Street}" : "pelo ponto informado")}: " +
-                      $"girado {fit.Place.Rotation:0.0}° e encaixado nas ruas do mapa ({fit.OnStreets:P0} das linhas sobre as ruas).";
+                    ? "Desenho colocado com o meio no ponto informado, sem girar: não foi possível encaixá-lo nas ruas " +
+                      "(os servidores do mapa podem estar ocupados). Clique em Posicionar para tentar de novo ou acerte com o ajuste fino, se preciso."
+                    : $"Desenho posicionado {(fit.Street.Length > 0 ? $"pela {fit.Street}" : "pelo ponto informado")}: " +
+                      $"girado {fit.Place.Rotation:0.0}° e encaixado nas ruas do mapa ({fit.OnStreets:P0} das linhas sobre as ruas)." +
+                      (fit.OnStreets < 0.3 ? " O encaixe ficou fraco: confira no Google Earth e, se estiver errado, informe um ponto mais perto do meio da obra." : string.Empty);
                 ok = true;
             }
         }
@@ -259,6 +309,27 @@ internal sealed class DwgPage : Page
         _where.Text += Environment.NewLine + message;
         if (userAsked && !ok)
             Dialogs.Warn(this, "Desenho não posicionado", message);
+    }
+
+    /// <summary>Where a neighborhood or address is, by OpenStreetMap; null when not found or no internet.</summary>
+    private async Task<(double Lat, double Lon)?> LookUpAsync(string place)
+    {
+        SetBusy(true, "Procurando o lugar no mapa...");
+        try
+        {
+            using var geocoder = new NominatimGeocoder();
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            return await LocalPlacer.PlaceAsync(geocoder, [("q", place)], cancel.Token);
+        }
+        catch (Exception e) when (e is HttpRequestException or GeocoderRefusedException or OperationCanceledException)
+        {
+            Trace.TraceWarning("Falha ao procurar o lugar: {0}", e.Message);
+            return null;
+        }
+        finally
+        {
+            SetBusy(false);
+        }
     }
 
     private HashSet<string> CheckedLayers =>
@@ -279,38 +350,56 @@ internal sealed class DwgPage : Page
 
     /// <summary>Moves the drawing onto the streets whose names it carries (see <see cref="StreetAligner"/>).</summary>
     /// <param name="userAsked">False for the run on opening: it only reports in the place line, never with a dialog.</param>
-    private async void Align(bool userAsked)
+    /// <param name="near">A place given by the user, to look for its streets there.</param>
+    private async void Align(bool userAsked, (double Lat, double Lon)? near)
     {
         if (_busy || _drawing is null || _path is null)
             return;
         var drawing = _drawing;
         var path = _path;
-        var start = Settings;
+        var start = OwnSettings;
         var layers = CheckedLayers;
         SetBusy(true, "Procurando as ruas...");
         _align.Enabled = false;
         var progress = new Progress<string>(text => _generate.Text = text);
         string? message = null;
         var ok = false;
+        var byPoint = false;
         try
         {
             using var geocoder = new NominatimGeocoder();
-            using var cancel = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-            var (labels, lines) = await Task.Run(() => (StreetAligner.Labels(drawing, start, layers), StreetAligner.LinePoints(drawing, start, layers)));
-            var fit = await StreetAligner.FindAsync(labels, lines, geocoder, progress, cancel.Token);
-            if (fit is not null && !ReferenceEquals(drawing, _drawing))
+            using var cancel = new CancellationTokenSource(TimeSpan.FromMinutes(6));
+            var cities = near is { } given ? [given] : await LocalPlacer.CityCentersAsync(drawing, geocoder, cancel.Token);
+            if (!ReferenceEquals(drawing, _drawing))
                 return;
-            if (fit is null)
+            var zone = LocalPlacer.GuessZone(drawing, start, layers, cities);
+            if (zone != start.Zone)
             {
-                message = "Não foi possível conferir a posição pelo mapa: o desenho não tem nomes de rua que o mapa conheça " +
-                          "e suas linhas não estão perto das ruas do OpenStreetMap.";
+                _loading = true;
+                _zone.SelectedIndex = zone - 17;
+                _loading = false;
+                SaveOptions(); // the position found is for this zone
+                start = start with { Zone = zone };
+                _corrected = $"{_corrected} Zona UTM corrigida para {zone}, a da cidade do desenho.".Trim();
+            }
+            var placed = await StreetAligner.PlaceAsync(drawing, start, layers, geocoder, progress, cancel.Token, cities, near);
+            var fit = placed?.Fit;
+            if (!ReferenceEquals(drawing, _drawing))
+                return;
+            if (fit is null && near is not null && !start.Degrees)
+            {
+                byPoint = true;
+            }
+            else if (fit is null)
+            {
+                message = "Não foi possível conferir a posição pelo mapa: as ruas do desenho não foram achadas no OpenStreetMap " +
+                          "(ou os servidores do mapa estão ocupados). Escreva abaixo o bairro e a cidade da obra e clique em Posicionar.";
             }
             else
             {
-                // Settings measure in UTM meters; the shift found is in meters on the ground, which is the same thing here.
-                _east.Value = Math.Clamp((decimal)Math.Round(start.EastMeters + fit.EastMeters, 1), _east.Minimum, _east.Maximum);
-                _north.Value = Math.Clamp((decimal)Math.Round(start.NorthMeters + fit.NorthMeters, 1), _north.Minimum, _north.Maximum);
-                Config.TrySave(() => Config.SaveDwgOffset(path, (double)_east.Value, (double)_north.Value));
+                _place = null;
+                Config.TrySave(() => Config.ClearDwgPlace(path));
+                SetOffset(path, placed!.Value.Settings.EastMeters, placed.Value.Settings.NorthMeters);
                 var moved = Math.Sqrt(fit.EastMeters * fit.EastMeters + fit.NorthMeters * fit.NorthMeters);
                 var how = (fit.Streets > 0 ? $"pelos nomes de {fit.Streets} ruas" : "pelas ruas do mapa") +
                           (fit.Snapped ? " e encaixando as linhas do desenho nas ruas do OpenStreetMap" : string.Empty);
@@ -331,6 +420,11 @@ internal sealed class DwgPage : Page
             SetBusy(false);
             _align.Enabled = _drawing is not null;
         }
+        if (byPoint)
+        {
+            PlaceLocal(userAsked, near);
+            return;
+        }
         ShowPlace();
         if (message is not null)
         {
@@ -340,13 +434,27 @@ internal sealed class DwgPage : Page
         }
     }
 
+    private void SetOffset(string path, double east, double north)
+    {
+        _loading = true;
+        _east.Value = Math.Clamp((decimal)Math.Round(east, 1), _east.Minimum, _east.Maximum);
+        _north.Value = Math.Clamp((decimal)Math.Round(north, 1), _north.Minimum, _north.Maximum);
+        _loading = false;
+        Config.TrySave(() => Config.SaveDwgOffset(path, (double)_east.Value, (double)_north.Value));
+    }
+
     private void OptionsChanged()
     {
         ShowMode();
-        Config.TrySave(() => Config.SaveDwgOptions(_degrees.Checked, ZoneNumber, _hemisphere.SelectedIndex == 0,
-            Math.Max(0, _unit.SelectedIndex), _blocks.Checked));
+        if (_loading)
+            return;
+        SaveOptions();
         ShowPlace();
     }
+
+    private void SaveOptions() =>
+        Config.TrySave(() => Config.SaveDwgOptions(_degrees.Checked, ZoneNumber, _hemisphere.SelectedIndex == 0,
+            Math.Max(0, _unit.SelectedIndex), _blocks.Checked));
 
     public override bool Accepts(string path) => HasExtension(path, ".dwg") || HasExtension(path, ".dxf");
 
@@ -408,22 +516,27 @@ internal sealed class DwgPage : Page
         _east.Value = Math.Clamp((decimal)east, _east.Minimum, _east.Maximum);
         _north.Value = Math.Clamp((decimal)north, _north.Minimum, _north.Maximum);
         _place = Config.LoadDwgPlace(path);
-        var all = drawing.Model.Select(e => e.Layer).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        _local = _place is not null || LocalPlacer.HasNoCoordinates(drawing, Settings with { Degrees = false }, all);
-        _nearRow.Visible = _local;
+        _corrected = string.Empty;
+        Detect(drawing);
+        // A drawing with coordinates has north up: a place that turns it was a wrong guess.
+        if (!_local && _place is { Place.Rotation: > 10 and < 350 })
+        {
+            _place = null;
+            Config.TrySave(() => Config.ClearDwgPlace(path));
+        }
+        _nearRow.Visible = true;
         _near.Text = string.Empty;
         _loading = false;
         FillLayers();
         _align.Enabled = true;
+        if (_place is not null)
+            return;
+        // No real coordinates: found by the street written in it, or by a point the user gives.
         if (_local)
-        {
-            // No real coordinates: found by the street written in it, or by a point the user gives.
-            if (_place is null)
-                PlaceLocal(userAsked: false, near: null);
-        }
+            PlaceLocal(userAsked: false, near: null);
         // A drawing already adjusted keeps its adjustment; a new one is put on its streets right away.
         else if (east == 0 && north == 0)
-            Align(userAsked: false);
+            Align(userAsked: false, near: null);
     }
 
     private void FillLayers()
@@ -507,7 +620,7 @@ internal sealed class DwgPage : Page
             if (_saysSad69)
                 text += " A moldura do desenho indica o datum antigo (SAD 69 / Chuá)" +
                         (settings.Sad69 ? ", já selecionado." : ": sem selecioná-lo, o mapa fica uns 60 m fora do lugar.");
-            _where.Text = text;
+            _where.Text = _corrected.Length > 0 ? text + Environment.NewLine + _corrected : text;
         }
         ShowSummary();
     }

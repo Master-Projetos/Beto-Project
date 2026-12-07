@@ -184,7 +184,7 @@ internal static class CadMapBuilder
         if (!double.IsFinite(px) || !double.IsFinite(py))
             return false;
         if (settings.Place is not null)
-            return Math.Abs(px) < 1_000_000 && Math.Abs(py) < 1_000_000;
+            return Math.Abs(px) < 20_000_000 && Math.Abs(py) < 20_000_000;
         if (settings.Degrees)
             return px is >= -180 and <= 180 && py is >= -90 and <= 90 && (Math.Abs(px) > 0.5 || Math.Abs(py) > 0.5);
         // A UTM zone is about 670 km wide around its 500 km false easting; northings go from 0 to 10,000 km.

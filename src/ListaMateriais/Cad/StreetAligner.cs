@@ -195,13 +195,31 @@ internal static partial class StreetAligner
     /// </summary>
     /// <exception cref="HttpRequestException">No internet.</exception>
     /// <exception cref="GeocoderRefusedException">The map service refuses to answer.</exception>
+    /// <param name="cities">Centers of the cities written in the drawing: where its streets are looked for when they are not where it is drawn.</param>
+    /// <param name="near">A place given by the user, which is then the only one looked at.</param>
     public static async Task<StreetFit?> FindAsync(IReadOnlyList<StreetLabel> labels, IReadOnlyList<(double Lat, double Lon)> lines,
-        NominatimGeocoder geocoder, IProgress<string>? progress, CancellationToken cancel)
+        NominatimGeocoder geocoder, IProgress<string>? progress, CancellationToken cancel,
+        IReadOnlyList<(double Lat, double Lon)>? cities = null, (double Lat, double Lon)? near = null)
     {
         StreetFit? fit = null;
         var streets = new Dictionary<string, List<List<(double Lat, double Lon)>>>();
-        if (labels.Count > 0)
+        if (labels.Count > 0 && near is null)
             fit = await ByNamesAsync(labels, streets, geocoder, progress, cancel).ConfigureAwait(false);
+        // Drawn kilometers away from its streets, in another town even.
+        if (fit is null && labels.Count > 0)
+        {
+            foreach (var center in near is { } given ? [given] : cities ?? [])
+            {
+                progress?.Report("Procurando as ruas na cidade do desenho...");
+                fit = await AroundAsync(labels, center, cancel).ConfigureAwait(false);
+                if (fit is not null)
+                    break;
+            }
+        }
+        // Not where it should be: fitting it onto the streets that happen to be there would only hide that.
+        if (fit is null && (near is not null
+                            || lines.Count > 0 && cities is { Count: > 0 } && cities.All(c => Kilometers(c, lines[lines.Count / 2]) > 10)))
+            return null;
 
         // Then every street of the map around the drawing, to fit its lines onto them; this also checks a drawing
         // without street names, within some 40 m of where it is.
@@ -217,6 +235,132 @@ internal static partial class StreetAligner
                 return snapped;
         }
         return fit;
+    }
+
+    /// <summary>
+    /// Finds the shift of a drawing and gives the settings that apply it. The shift is found in meters to the true north
+    /// and the settings move along the UTM grid, which leans a little: over 40 km the two are some 200 m apart.
+    /// </summary>
+    public static async Task<(CadGeoSettings Settings, StreetFit Fit)?> PlaceAsync(CadDrawing drawing, CadGeoSettings settings, ISet<string> layers,
+        NominatimGeocoder geocoder, IProgress<string>? progress, CancellationToken cancel,
+        IReadOnlyList<(double Lat, double Lon)>? cities = null, (double Lat, double Lon)? near = null)
+    {
+        var (labels, lines) = await Task.Run(() => (Labels(drawing, settings, layers), LinePoints(drawing, settings, layers)), cancel).ConfigureAwait(false);
+        var fit = await FindAsync(labels, lines, geocoder, progress, cancel, cities, near).ConfigureAwait(false);
+        if (fit is null)
+            return null;
+        var moved = Moved(settings, drawing, layers, fit);
+        if (Math.Abs(fit.EastMeters) + Math.Abs(fit.NorthMeters) < 500)
+            return (moved, fit);
+        // Moved far, the grid leans differently there too: fitted once more where it landed.
+        var there = await Task.Run(() => LinePoints(drawing, moved, layers), cancel).ConfigureAwait(false);
+        var still = new StreetFit(0, 0, 0, 0, double.NaN);
+        var again = there.Count == 0 ? still : Snap(still, there, await RoadsAsync(there, still, cancel).ConfigureAwait(false));
+        return (Moved(moved, drawing, layers, again), fit with { Snapped = again.Snapped });
+    }
+
+    /// <summary>The settings that put the middle of the drawing where the shift, in meters to the true east and north, takes it.</summary>
+    internal static CadGeoSettings Moved(CadGeoSettings settings, CadDrawing drawing, ISet<string> layers, StreetFit fit)
+    {
+        var kept = CadMapBuilder.OnTheMap(drawing, settings, layers).Kept;
+        if (kept.Count == 0)
+            return settings;
+        var x = Median(kept.Select(e => e.Points[0].X));
+        var y = Median(kept.Select(e => e.Points[0].Y));
+        var (lat, lon) = CadMapBuilder.ToLatLon(settings, x, y);
+        var cos = Math.Cos(lat * Math.PI / 180);
+        var (toLat, toLon) = (lat + fit.NorthMeters / MetersPerDegree, lon + fit.EastMeters / (MetersPerDegree * cos));
+        for (var i = 0; i < 8; i++)
+        {
+            var (atLat, atLon) = CadMapBuilder.ToLatLon(settings, x, y);
+            settings = settings with
+            {
+                EastMeters = settings.EastMeters + (toLon - atLon) * MetersPerDegree * cos,
+                NorthMeters = settings.NorthMeters + (toLat - atLat) * MetersPerDegree,
+            };
+        }
+        return settings;
+    }
+
+    internal static double Kilometers((double Lat, double Lon) a, (double Lat, double Lon) b)
+    {
+        var (dy, dx) = (a.Lat - b.Lat, (a.Lon - b.Lon) * Math.Cos(a.Lat * Math.PI / 180));
+        return Math.Sqrt(dx * dx + dy * dy) * MetersPerDegree / 1000;
+    }
+
+    /// <summary>The shift that puts the drawing on its streets around a place, however far it is drawn from there.</summary>
+    private static async Task<StreetFit?> AroundAsync(IReadOnlyList<StreetLabel> labels, (double Lat, double Lon) center, CancellationToken cancel)
+    {
+        // Only the streets with a word of the names, in the whole town and around it: a large one has too many to get all.
+        const double half = 0.2;
+        var names = labels.GroupBy(l => l.Name).OrderByDescending(g => g.Count()).Select(g => g.Key).Take(60).ToList();
+        var words = names.Select(KeyWord).OfType<string>().Distinct().ToList();
+        if (words.Count == 0)
+            return null;
+        var roads = await AskRoadsAsync(string.Create(CultureInfo.InvariantCulture,
+            $"[out:json][timeout:60];way[\"highway\"][\"name\"~\"{string.Join('|', words)}\",i]({center.Lat - half:0.####},{center.Lon - half:0.####},{center.Lat + half:0.####},{center.Lon + half:0.####});out geom;"),
+            cancel).ConfigureAwait(false);
+        var streets = new Dictionary<string, List<List<(double Lat, double Lon)>>>();
+        foreach (var name in names)
+        {
+            var found = roads.Where(r => SameStreet(name, r.Name)).Select(r => r.Line).ToList();
+            if (found.Count > 0)
+                streets[name] = found;
+        }
+        return Solve(labels, streets, double.MaxValue);
+    }
+
+    /// <summary>The longest word of a street name as a pattern for the map, where it may have accents.</summary>
+    private static string? KeyWord(string name)
+    {
+        var word = name.Split([' ', '.', ',', '-'], StringSplitOptions.RemoveEmptyEntries).Skip(1).Select(AddressText.Plain)
+            .Where(w => w.Length >= 4 && w.All(char.IsAsciiLetter) && !Titles.ContainsValue(w)).MaxBy(w => w.Length);
+        return word is null ? null : string.Concat(word.Select(c => "AEIOUC".Contains(c, StringComparison.Ordinal) ? ".{1,2}" : c.ToString()));
+    }
+
+    private static readonly Dictionary<string, string> Titles = new()
+    {
+        ["DR"] = "DOUTOR", ["DRA"] = "DOUTORA", ["GEN"] = "GENERAL", ["GAL"] = "GENERAL", ["CEL"] = "CORONEL", ["CAP"] = "CAPITAO", ["PROF"] = "PROFESSOR",
+        ["PROFA"] = "PROFESSORA", ["PE"] = "PADRE", ["STA"] = "SANTA", ["STO"] = "SANTO", ["ENG"] = "ENGENHEIRO", ["PRES"] = "PRESIDENTE", ["VER"] = "VEREADOR",
+    };
+
+    /// <summary>
+    /// True when both names are the same street as drawings and the map write it: "Rua Miguel A. Cardoso" and "Rua Miguel
+    /// Alves Cardoso", one word more or less, or one letter off in a word.
+    /// </summary>
+    internal static bool SameStreet(string a, string b)
+    {
+        var (x, y) = (Words(a), Words(b));
+        if (x.Count > y.Count)
+            (x, y) = (y, x);
+        if (x.Count == 0 || y.Count - x.Count > 1 || x.Count == 1 && y.Count > 1)
+            return false;
+        var at = 0;
+        foreach (var word in y)
+        {
+            if (at < x.Count && SameWord(x[at], word))
+                at++;
+        }
+        return at == x.Count;
+
+        static List<string> Words(string name) =>
+            [.. AddressText.Plain(name).Split([' ', '.', ',', '-'], StringSplitOptions.RemoveEmptyEntries).Skip(1)
+                .Where(w => w is not ("DE" or "DA" or "DO" or "DAS" or "DOS" or "E")).Select(w => Titles.GetValueOrDefault(w, w))];
+
+        static bool SameWord(string a, string b)
+        {
+            if (a == b)
+                return true;
+            if (a.Length == 1 || b.Length == 1)
+                return a[0] == b[0];
+            if (Math.Min(a.Length, b.Length) < 5 || Math.Abs(a.Length - b.Length) > 1)
+                return false;
+            var start = 0;
+            while (start < Math.Min(a.Length, b.Length) && a[start] == b[start])
+                start++;
+            var (ra, rb) = (a[start..], b[start..]);
+            return a.Length == b.Length ? ra[1..] == rb[1..] : a.Length > b.Length ? ra[1..] == rb : ra == rb[1..];
+        }
     }
 
     private static async Task<StreetFit?> ByNamesAsync(IReadOnlyList<StreetLabel> labels, Dictionary<string, List<List<(double Lat, double Lon)>>> streets,
@@ -248,7 +392,11 @@ internal static partial class StreetAligner
 
     private static HttpClient CreateHttp()
     {
-        var http = new HttpClient { Timeout = TimeSpan.FromSeconds(25) };
+        var http = new HttpClient(new HttpClientHandler { AutomaticDecompression = System.Net.DecompressionMethods.All })
+        {
+            // A busy server takes some 50 s to answer for a whole neighborhood.
+            Timeout = TimeSpan.FromSeconds(75),
+        };
         http.DefaultRequestHeaders.UserAgent.Add(new System.Net.Http.Headers.ProductInfoHeaderValue("ListaMateriais-Geocoder", Updater.Current.ToString()));
         return http;
     }
@@ -271,31 +419,74 @@ internal static partial class StreetAligner
 
     /// <summary>Every street, road and path of OpenStreetMap in the box; empty when no server answers.</summary>
     internal static async Task<List<List<(double Lat, double Lon)>>> RoadsAsync(double south, double west, double north, double east,
+        CancellationToken cancel) =>
+        [.. (await NamedRoadsAsync(south, west, north, east, cancel).ConfigureAwait(false)).Select(r => r.Line)];
+
+    // The boxes already downloaded: trying again, or fitting after finding, asks for the same streets.
+    private static readonly List<(double South, double West, double North, double East, List<(string Name, List<(double Lat, double Lon)> Line)> Roads)> Boxes = [];
+
+    private static async Task<List<(string Name, List<(double Lat, double Lon)> Line)>> NamedRoadsAsync(double south, double west, double north, double east,
         CancellationToken cancel)
     {
         if (north - south > 0.15 || east - west > 0.15)
             return [];
+        lock (Sync)
+        {
+            var known = Boxes.FirstOrDefault(b => b.South <= south && b.West <= west && b.North >= north && b.East >= east).Roads;
+            if (known is not null)
+                return [.. known.Where(r => r.Line.Any(p => p.Lat >= south && p.Lat <= north && p.Lon >= west && p.Lon <= east))];
+        }
         var query = string.Create(CultureInfo.InvariantCulture,
             $"[out:json][timeout:60];way[\"highway\"]({south:0.######},{west:0.######},{north:0.######},{east:0.######});out geom;");
-        foreach (var server in Overpass)
+        var roads = await AskRoadsAsync(query, cancel).ConfigureAwait(false);
+        if (roads.Count > 0)
         {
+            lock (Sync)
+            {
+                if (Boxes.Count >= 8)
+                    Boxes.RemoveAt(0);
+                Boxes.Add((south, west, north, east, roads));
+            }
+        }
+        return roads;
+    }
+
+    private static async Task<List<(string Name, List<(double Lat, double Lon)> Line)>> AskRoadsAsync(string query, CancellationToken cancel)
+    {
+        // Streets change little: an answer is kept for a month, as the servers are slow and often full.
+        var file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ListaMateriais", "ruas",
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(query)))[..32] + ".json");
+        try
+        {
+            if (File.Exists(file) && DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < TimeSpan.FromDays(30)
+                && Roads(await File.ReadAllTextAsync(file, cancel).ConfigureAwait(false)) is { Count: > 0 } kept)
+                return kept;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException
+                                      or FormatException or NullReferenceException)
+        {
+            Trace.TraceWarning("Ruas guardadas ilegíveis: {0}", e.Message);
+        }
+        var clock = Stopwatch.StartNew();
+        // The public servers are often full for a moment and ask to be tried again after a pause.
+        for (var attempt = 0; attempt < Overpass.Length * 4 && clock.Elapsed < TimeSpan.FromSeconds(90); attempt++)
+        {
+            if (attempt > 0 && attempt % Overpass.Length == 0)
+                await Task.Delay(TimeSpan.FromSeconds(attempt / Overpass.Length * 4), cancel).ConfigureAwait(false);
+            var server = Overpass[attempt % Overpass.Length];
             try
             {
                 using var content = new FormUrlEncodedContent([new KeyValuePair<string, string>("data", query)]);
                 using var response = await Http.PostAsync(new Uri(server), content, cancel).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                     continue;
-                var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(cancel).ConfigureAwait(false));
-                var roads = new List<List<(double Lat, double Lon)>>();
-                foreach (var way in (json?["elements"] as JsonArray ?? []).OfType<JsonObject>())
-                {
-                    var road = (way["geometry"] as JsonArray ?? []).OfType<JsonObject>()
-                        .Select(p => (p["lat"]!.GetValue<double>(), p["lon"]!.GetValue<double>())).ToList();
-                    if (road.Count >= 2)
-                        roads.Add(road);
-                }
+                var answer = await response.Content.ReadAsStringAsync(cancel).ConfigureAwait(false);
+                var roads = Roads(answer);
                 if (roads.Count > 0)
+                {
+                    Keep(file, answer);
                     return roads;
+                }
             }
             catch (Exception e) when (e is HttpRequestException or System.Text.Json.JsonException or InvalidOperationException
                                           or FormatException or NullReferenceException
@@ -305,6 +496,38 @@ internal static partial class StreetAligner
             }
         }
         return [];
+
+        static List<(string Name, List<(double Lat, double Lon)> Line)> Roads(string answer)
+        {
+            var json = JsonNode.Parse(answer);
+            var roads = new List<(string Name, List<(double Lat, double Lon)> Line)>();
+            // A server that gave up halfway says so in a remark, with part of the streets.
+            if (json?["remark"] is not null)
+                return roads;
+            foreach (var way in (json?["elements"] as JsonArray ?? []).OfType<JsonObject>())
+            {
+                var road = (way["geometry"] as JsonArray ?? []).OfType<JsonObject>()
+                    .Select(p => (p["lat"]!.GetValue<double>(), p["lon"]!.GetValue<double>())).ToList();
+                if (road.Count >= 2)
+                    roads.Add((way["tags"]?["name"]?.GetValue<string>() ?? string.Empty, road));
+            }
+            return roads;
+        }
+
+        static void Keep(string file, string answer)
+        {
+            try
+            {
+                var folder = Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                foreach (var old in folder.GetFiles("*.json").Where(f => DateTime.UtcNow - f.LastWriteTimeUtc > TimeSpan.FromDays(30)))
+                    old.Delete();
+                File.WriteAllText(file, answer);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Trace.TraceWarning("Ruas não guardadas: {0}", e.Message);
+            }
+        }
     }
 
     /// <summary>
@@ -329,7 +552,8 @@ internal static partial class StreetAligner
 
         // Coarse: vote in 50 m cells, one vote per street name and cell, so a long street cannot outvote the rest.
         const double cell = 50;
-        var votes = new Dictionary<(int, int), HashSet<string>>();
+        var votes = new Dictionary<(int, int), List<string>>();
+        var far = searchMeters > SearchMeters;
         for (var i = 0; i < used.Count; i++)
         {
             var seen = new HashSet<(int, int)>();
@@ -357,10 +581,11 @@ internal static partial class StreetAligner
             return null;
 
         // Several cells may tie; each is refined and the best fit kept.
-        var top = votes.Max(v => v.Value.Count);
+        var ranked = votes.Select(v => (v.Key, Names: v.Value.Distinct().Count(), Labels: v.Value.Count)).ToList();
+        var top = ranked.Max(v => v.Names);
         StreetFit? best = null;
         var bestScore = double.MaxValue;
-        var seeds = votes.Where(v => v.Value.Count >= Math.Max(2, top - 1)).OrderByDescending(v => v.Value.Count).Take(12)
+        var seeds = ranked.Where(v => v.Names >= Math.Max(2, top - 1)).OrderByDescending(v => v.Names).ThenByDescending(v => v.Labels).Take(far ? 60 : 12)
             .Select(v => ((v.Key.Item1 + 0.5) * cell, (v.Key.Item2 + 0.5) * cell)).ToList();
         // Where the drawing already is: it stays unless a shift is clearly better.
         var stayScore = Score(0, 0);
@@ -374,8 +599,11 @@ internal static partial class StreetAligner
                 best = Fit(x, y);
             }
         }
-        if (best is null || stayScore <= bestScore * 1.25)
+        if (best is null || stayScore <= bestScore * 1.25 && Fit(0, 0).Labels >= 3)
             best = Fit(0, 0);
+        // Anywhere in a town, two streets can be made to fit by chance: three must agree, with most of the names.
+        if (far)
+            return best.Streets >= 3 && best.Labels * 2 > used.Count ? best : null;
         return best is { Streets: >= 2, Labels: >= 3, MedianMeters: <= 30 } ? best : null;
 
         (double X, double Y) Refine(double x, double y)
@@ -418,7 +646,7 @@ internal static partial class StreetAligner
         StreetFit Fit(double x, double y)
         {
             var distances = Distances(x, y);
-            var close = Enumerable.Range(0, used.Count).Where(i => distances[i] <= 40).ToList();
+            var close = Enumerable.Range(0, used.Count).Where(i => distances[i] <= (far ? 55 : 40)).ToList();
             return new StreetFit(x, y, close.Select(i => used[i].Name).Distinct().Count(), close.Count, Median(distances));
         }
     }
