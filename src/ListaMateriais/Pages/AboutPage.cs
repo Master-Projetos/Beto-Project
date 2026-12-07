@@ -52,7 +52,7 @@ internal sealed class AboutPage : Page
                          "Ctrl+1 a Ctrl+9 e Ctrl+0 — trocar de página\n" +
                          "Enter — gerar\n" +
                          "Arrastar um arquivo para a janela — abrir na página certa (PDF e Word em Gerar, Excel em Mapa, " +
-                         "KMZ/KML em Simplificar ou, com Conferir aberta, em Conferir; com Apresentação aberta, a planilha vai para ela)"))
+                         "KMZ/KML em KMZ de Beta ou, com Conferir aberta, em Conferir; com Apresentação aberta, a planilha vai para ela)"))
             .Add(Ui.Hint("Não somos um setor de sistemas, e não sabemos ler uma planilha de Excel. Obrigado por nao fazerem nada por nos, e somente pegar os creditos. ~ Eduardo Viana, 2026"), top: 20)
             .Spring(), 460);
     }

@@ -68,6 +68,8 @@ public class KmlReaderTests
         // The style map points to the normal style: red (KML colors are aabbggrr).
         Assert.Equal(Color.FromArgb(255, 255, 0, 0).ToArgb(), cable.Color!.Value.ToArgb());
 
+        Assert.Equal(2, cable.Width);
+
         var pole = map.Features[1];
         Assert.Equal(FeatureKind.Point, pole.Kind);
         Assert.Equal(-23.1, pole.Points[0].Latitude);
@@ -261,6 +263,55 @@ public class MapSimplifierTests
         Assert.Equal("15", styles[urls[0]].Descendants(kml + "width").Single().Value);
         Assert.Equal("10", styles[urls[1]].Descendants(kml + "width").Single().Value);
         Assert.Equal(SimpleKmzWriter.KmlColor(green, 0xFF), styles[urls[1]].Descendants(kml + "color").First().Value);
+    }
+
+    [Fact]
+    public void Paints_the_cables_by_their_original_width_and_keeps_only_what_is_checked()
+    {
+        var content = Content(
+            new MapFeature("a", "Cabos", FeatureKind.Line, [P(0, 0), P(10 * Meter, 0)], Color.Green, 2),
+            new MapFeature("b", "Cabos", FeatureKind.Line, [P(10 * Meter, 0), P(20 * Meter, 0)], Color.Green, 4),
+            new MapFeature("c", "Cabos", FeatureKind.Line, [P(1, 0), P(1.001, 0)], Color.Green, 7),
+            new MapFeature("d", "Ruas", FeatureKind.Line, [P(2, 0), P(2.001, 0)], Color.Green, 2),
+            new MapFeature("CTO 1", "CTO", FeatureKind.Point, [P(0, 0)], Color.Red),
+            new MapFeature("P 1", "Postes", FeatureKind.Point, [P(0, 0)], Color.Red));
+        var grouping = MapGrouping.Of(content);
+        var names = MapColors.ForWidths([2, 4, 7], new Dictionary<double, string>());
+        Assert.Equal(["vermelho", "azul", "verde"], names);
+        Color Named(string name) => MapColors.Choices.First(c => c.Name == name).Color;
+
+        var map = MapSimplifier.ByWidth(content, grouping,
+            [.. grouping.Groups.Select(g => new GroupChoice(g.SuggestedName, g.Folder is "Cabos" or "CTO"))],
+            [new WidthChoice(2, "Dois", Named("vermelho"), true), new WidthChoice(4, "Quatro", Named("azul"), true), new WidthChoice(7, "Sete", Named("verde"), false)],
+            SimplifyLevel.Little, 6);
+
+        Assert.Equal(["Dois", "Quatro", "Cto"], map.Layers.Select(l => l.Name));
+        Assert.Equal(Named("vermelho"), map.Layers[0].Color);
+        Assert.Equal(Named("azul"), map.Layers[1].Color);
+        // Pieces that meet but have different widths stay apart, and the unchecked folder is out.
+        Assert.Single(map.Layers[0].Lines);
+        Assert.Single(map.Layers[1].Lines);
+        Assert.Single(map.Layers[2].Points);
+        // Red means width 2 here: the points, red before, get another color.
+        Assert.NotEqual(Named("vermelho"), map.Layers[2].Color);
+    }
+
+    [Fact]
+    public void A_color_saved_for_a_width_wins_over_the_standard_one()
+    {
+        Assert.Equal(["roxo", "azul"], MapColors.ForWidths([2, 4], new Dictionary<double, string> { [2] = "roxo", [4] = "inexistente" }));
+    }
+
+    [Fact]
+    public void With_too_many_folders_the_ones_of_the_same_name_become_one_group()
+    {
+        var content = Content([.. Enumerable.Range(1, 20).SelectMany(i => new[]
+        {
+            new MapFeature("c", $"Rota {i} / CTO", FeatureKind.Point, [P(0, i)], Color.Red),
+            new MapFeature("p", $"Rota {i} / Postes", FeatureKind.Point, [P(1, i)], Color.Red),
+        })]);
+
+        Assert.Equal(["Cto", "Postes"], MapGrouping.Of(content).Groups.Select(g => g.SuggestedName));
     }
 
     [Fact]

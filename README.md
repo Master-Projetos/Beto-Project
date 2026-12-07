@@ -100,12 +100,16 @@ file is generated. The marker is a shape (pin, circle, square, triangle, diamond
 color and size you choose, or a picture from the computer; it is stored inside the KMZ, so it shows
 on any machine.
 
-## Simplifying a map (KMZ)
+## Beta map (KMZ de Beta)
 
-The "Simplificar KMZ" page takes a busy technical `.kmz`/`.kml` (thousands of points, cables drawn
+The "KMZ de Beta" page (formerly "Simplificar KMZ") takes a busy technical `.kmz`/`.kml` (thousands of points, cables drawn
 in short pieces, dozens of colors, descriptions and data tables) and writes a map anyone can read:
 
-- **Só os cabos** (the default): every line of the map becomes a cable, all in one layer of one color
+- **Cabos pintados por espessura** (the default): the cables are told apart by the line width they have in
+  the original map (`LineStyle/width`; 1 when the file gives none), and each width gets its own color and
+  legend entry. Width 2 starts red and width 4 blue; the colors picked are remembered per width. A width can be
+  unchecked, and the list below it says what else appears: cables start checked, points and areas unchecked;
+- **Só os cabos**: every line of the map becomes a cable, all in one layer of one color
   (neon green #39FF14 unless another is picked; amarelo, ciano, rosa and laranja neon and branco are there too) with a dark edge drawn under each line so it stands out on any ground, and thick ("Grossos" 6 px, "Bem grossos" 10 px, "Grossíssimos" 14 px);
   points (CTO, CEO, splice boxes, poles) and areas are left out. Lines that are not cables can be unchecked;
 - **Tudo**: every group kept, as below.
@@ -255,7 +259,7 @@ them use those copies. A machine that never had a copy with templates asks for t
 ```
 src/ListaMateriais/
   Program.cs, MainForm.cs   entry point; window with the navigation pane, file drop and shortcuts
-  Pages/                    one file per page (Gerar, Mapa, DWG, Simplificar, Conferir, Apresentação, Planilha, Modelos, Cabeçalhos, Configurações, Sobre)
+  Pages/                    one file per page (Gerar, Mapa, DWG, KMZ de Beta, Conferir, Apresentação, Planilha, Modelos, Cabeçalhos, Configurações, Sobre)
   Planilhas/                paint cells and filter rows of an .xlsx
   Ui.cs, Dialogs.cs         shared look, layout helpers and the task dialogs
   *Form.cs                  dialogs of the generation flow (table selection, report data, placeholders)

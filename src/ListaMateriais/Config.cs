@@ -407,15 +407,39 @@ internal static partial class Config
         ["longitudeFirst"] = options.LongitudeFirst,
     });
 
-    /// <summary>How the last simple map was made: only the cables (true) or every group; color name; line width.</summary>
-    public static (bool CablesOnly, string Color, int Width) LoadSimplifyOptions() =>
-        (Read("simplifyCablesOnly", true), Read("simplifyCableColor", Kmz.MapColors.NeonName), Read("simplifyWidth", 10));
+    /// <summary>How the last simple map was made: what it keeps; color name of the one-color cables; line width.</summary>
+    public static (Kmz.SimplifyMode Mode, string Color, int Width) LoadSimplifyOptions() =>
+        (ReadEnum("simplifyMode", Kmz.SimplifyMode.ByWidth), Read("simplifyCableColor", Kmz.MapColors.NeonName), Read("simplifyWidth", 10));
 
-    public static void SaveSimplifyOptions(bool cablesOnly, string color, int width)
+    public static void SaveSimplifyOptions(Kmz.SimplifyMode mode, string color, int width)
     {
-        Write("simplifyCablesOnly", cablesOnly);
+        Write("simplifyMode", mode.ToString());
         Write("simplifyCableColor", color);
         Write("simplifyWidth", width);
+    }
+
+    /// <summary>The color name the user gave to the cables of each original thickness.</summary>
+    public static Dictionary<double, string> LoadWidthColors()
+    {
+        var colors = new Dictionary<double, string>();
+        if (ReadSettings()["simplifyWidthColors"] is JsonObject saved)
+        {
+            foreach (var (key, value) in saved)
+            {
+                if (double.TryParse(key, System.Globalization.CultureInfo.InvariantCulture, out var width)
+                    && value is JsonValue node && node.TryGetValue<string>(out var name))
+                    colors[width] = name;
+            }
+        }
+        return colors;
+    }
+
+    public static void SaveWidthColors(IReadOnlyDictionary<double, string> colors)
+    {
+        var json = new JsonObject();
+        foreach (var (width, name) in colors)
+            json[width.ToString(System.Globalization.CultureInfo.InvariantCulture)] = name;
+        Write("simplifyWidthColors", json);
     }
 
     /// <summary>How the last DWG was placed on the map: in degrees or UTM, zone, south, unit (0 m, 1 cm, 2 mm), and whether blocks are drawn.</summary>
