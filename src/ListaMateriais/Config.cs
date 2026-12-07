@@ -449,7 +449,7 @@ internal static partial class Config
     /// <summary>Where a drawing without real coordinates was put on the map; null when it was not.</summary>
     public static Cad.LocalFit? LoadDwgPlace(string drawing)
     {
-        var saved = Read<string?>("dwgPlace:" + Path.GetFileName(drawing).ToUpperInvariant(), null)?.Split(';');
+        var saved = Read<string?>("dwgPlaceSure:" + Path.GetFileName(drawing).ToUpperInvariant(), null)?.Split(';');
         if (saved is not { Length: 6 })
             return null;
         var values = new double[5];
@@ -462,10 +462,20 @@ internal static partial class Config
     }
 
     public static void SaveDwgPlace(string drawing, Cad.LocalFit place) =>
-        Write("dwgPlace:" + Path.GetFileName(drawing).ToUpperInvariant(), string.Create(CultureInfo.InvariantCulture,
+        Write("dwgPlaceSure:" + Path.GetFileName(drawing).ToUpperInvariant(), string.Create(CultureInfo.InvariantCulture,
             $"{place.Place.Latitude};{place.Place.Longitude};{place.Place.Rotation};{place.EastMeters};{place.NorthMeters};{place.Street.Replace(';', ',')}"));
 
-    public static void ClearDwgPlace(string drawing) => Write("dwgPlace:" + Path.GetFileName(drawing).ToUpperInvariant(), string.Empty);
+    /// <summary>Forgets a place found by the versions that accepted doubtful fits, with the adjustment made on it.</summary>
+    public static void DropDoubtfulDwgPlace(string drawing)
+    {
+        var key = "dwgPlace:" + Path.GetFileName(drawing).ToUpperInvariant();
+        if (string.IsNullOrEmpty(Read<string?>(key, null)))
+            return;
+        Write(key, string.Empty);
+        SaveDwgOffset(drawing, 0, 0);
+    }
+
+    public static void ClearDwgPlace(string drawing) => Write("dwgPlaceSure:" + Path.GetFileName(drawing).ToUpperInvariant(), string.Empty);
 
     private static string OffsetKey(string drawing) => "dwgOffset:" + Path.GetFileName(drawing).ToUpperInvariant();
 

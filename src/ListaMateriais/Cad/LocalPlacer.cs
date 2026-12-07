@@ -21,6 +21,10 @@ internal static partial class LocalPlacer
 {
     private const double MetersPerDegree = 111_320;
 
+    // Share of the lines on the streets in a right fit: 32 to 45% in real drawings, and up to 26% in false ones.
+    private const double Sure = 0.28;
+    private const double SureTurned = 0.35;
+
     [GeneratedRegex(@"^([A-Z][A-Z ]{2,40}?)\s*[-/]\s*([A-Z][A-Z ]{1,25})$")]
     private static partial Regex CityState();
 
@@ -142,6 +146,20 @@ internal static partial class LocalPlacer
         var points = DrawingPoints(drawing, local, layers);
         if (points.Count < 50)
             return null;
+        // All its street names at once, in the whole city written in it or around the place given: where they agree needs
+        // no coordinates at all.
+        var middle = (X: StreetAligner.Median(points.Select(p => p.X)), Y: StreetAligner.Median(points.Select(p => p.Y)));
+        if (StreetAligner.Labels(drawing, local, layers).Select(l => l.Name).Distinct().Count() >= 3)
+        {
+            foreach (var center in near is { } given ? [given] : await CityCentersAsync(drawing, geocoder, cancel).ConfigureAwait(false))
+            {
+                var there = local with { Place = new LocalPlace(center.Lat, center.Lon, 0), EastMeters = -middle.X, NorthMeters = -middle.Y };
+                if (await StreetAligner.PlaceAsync(drawing, there, layers, geocoder, progress, cancel, null, center).ConfigureAwait(false) is not { } placed)
+                    continue;
+                var (lat, lon) = CadMapBuilder.ToLatLon(placed.Settings, middle.X / local.UnitScale, middle.Y / local.UnitScale);
+                return await NearAsync(points, lat, lon, 4, cancel, 60).ConfigureAwait(false);
+            }
+        }
         if (near is { } point)
         {
             progress?.Report("Baixando as ruas da região...");
@@ -175,7 +193,7 @@ internal static partial class LocalPlacer
             if (best is { OnStreets: >= 0.35 })
                 break;
         }
-        return best is { OnStreets: >= 0.15 } ? best : null;
+        return best is { Place.Rotation: <= 5 or >= 355, OnStreets: >= Sure } or { OnStreets: >= SureTurned } ? best : null;
     }
 
     /// <summary>Points every 2 m along the lines of the drawing, in meters of the drawing.</summary>
@@ -271,21 +289,32 @@ internal static partial class LocalPlacer
     /// Around a point the user gave: the drawing is turned and moved onto the streets of the map there. When the map has
     /// no streets there (or cannot be reached), the middle of the drawing goes on the point, unturned.
     /// </summary>
-    private static async Task<LocalFit?> NearAsync(List<(double X, double Y)> drawn, double lat, double lon, int mostTurn, CancellationToken cancel)
+    private static async Task<LocalFit?> NearAsync(List<(double X, double Y)> drawn, double lat, double lon, int mostTurn, CancellationToken cancel,
+        double? farthest = null)
     {
         var cos = Math.Cos(lat * Math.PI / 180);
         (double X, double Y) Local((double Lat, double Lon) p) => ((p.Lon - lon) * MetersPerDegree * cos, (p.Lat - lat) * MetersPerDegree);
         var reach = Reach(drawn);
-        var margin = (reach + 500) / MetersPerDegree;
-        var roads = await StreetAligner.RoadsAsync(lat - margin, lon - margin / cos, lat + margin, lon + margin / cos, cancel).ConfigureAwait(false);
         var cx = StreetAligner.Median(drawn.Select(p => p.X));
         var cy = StreetAligner.Median(drawn.Select(p => p.Y));
-        var plain = new LocalFit(new LocalPlace(lat, lon, 0), -cx, -cy, double.NaN, string.Empty);
-        if (roads.Count == 0)
-            return plain;
-        var local = roads.Select(l => l.Select(Local).ToList()).ToList();
-        var fit = await Task.Run(() => Fit(drawn, lat, lon, local, local, reach + 500, string.Empty, cancel, mostTurn), cancel).ConfigureAwait(false);
-        return fit is { OnStreets: >= 0.15 } ? fit : plain;
+        // Close to the point first; then as far as the map gives at once, as the point may be at the other end of the work.
+        double[] distances = farthest is { } only ? [only] : [.. new[] { reach + 500, 7500 - reach }.Where((d, i) => i == 0 || d > reach + 500)];
+        foreach (var distance in distances)
+        {
+            var margin = (reach + distance) / MetersPerDegree;
+            var roads = await StreetAligner.RoadsAsync(lat - margin, lon - margin / cos, lat + margin, lon + margin / cos, cancel).ConfigureAwait(false);
+            if (roads.Count == 0)
+                continue;
+            var local = roads.Select(l => l.Select(Local).ToList()).ToList();
+            // North up, as nearly all are, before any turn: among all turns, a dense town always has some false fit.
+            foreach (var turn in mostTurn > 4 ? new[] { 4, mostTurn } : [mostTurn])
+            {
+                var fit = await Task.Run(() => Fit(drawn, lat, lon, local, local, distance, string.Empty, cancel, turn), cancel).ConfigureAwait(false);
+                if (fit.OnStreets >= (turn > 4 ? SureTurned : Sure))
+                    return fit;
+            }
+        }
+        return new LocalFit(new LocalPlace(lat, lon, 0), -cx, -cy, double.NaN, string.Empty);
     }
 
     /// <summary>How far the drawing reaches from its middle, in meters.</summary>
@@ -313,7 +342,7 @@ internal static partial class LocalPlacer
             // tens of meters at the ends of the drawing.
             var sample = Every(centered, 200);
             var rough = Every(centered, 250);
-            var targets = Every(Densify(targetLines, 20), 8000);
+            var targets = Every(Densify(targetLines, 20), mostTurn <= 4 ? 40_000 : 8000);
             const double cell = 30;
             double Score(List<(double X, double Y)> points, double cap, double angle, double x, double y)
             {

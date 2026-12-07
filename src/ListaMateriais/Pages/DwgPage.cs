@@ -287,11 +287,10 @@ internal sealed class DwgPage : Page
                 _place = fit;
                 Config.TrySave(() => Config.SaveDwgPlace(path, fit));
                 message = double.IsNaN(fit.OnStreets)
-                    ? "Desenho colocado com o meio no ponto informado, sem girar: não foi possível encaixá-lo nas ruas " +
-                      "(os servidores do mapa podem estar ocupados). Clique em Posicionar para tentar de novo ou acerte com o ajuste fino, se preciso."
+                    ? "Desenho colocado com o meio no ponto informado, sem encaixar: nenhum encaixe nas ruas foi confiável " +
+                      "(o ponto pode estar longe da obra, ou os servidores do mapa, ocupados). Informe um ponto no meio da obra, clique em Posicionar para tentar de novo ou acerte com o ajuste fino, se preciso."
                     : $"Desenho posicionado {(fit.Street.Length > 0 ? $"pela {fit.Street}" : "pelo ponto informado")}: " +
-                      $"girado {fit.Place.Rotation:0.0}° e encaixado nas ruas do mapa ({fit.OnStreets:P0} das linhas sobre as ruas)." +
-                      (fit.OnStreets < 0.3 ? " O encaixe ficou fraco: confira no Google Earth e, se estiver errado, informe um ponto mais perto do meio da obra." : string.Empty);
+                      $"girado {fit.Place.Rotation:0.0}° e encaixado nas ruas do mapa ({fit.OnStreets:P0} das linhas sobre as ruas).";
                 ok = true;
             }
         }
@@ -512,6 +511,7 @@ internal sealed class DwgPage : Page
         _saysSad69 = drawing.MentionsSad69();
         _loading = true;
         _datum.SelectedIndex = _saysSad69 ? 1 : 0;
+        Config.TrySave(() => Config.DropDoubtfulDwgPlace(path));
         var (east, north) = Config.LoadDwgOffset(path);
         _east.Value = Math.Clamp((decimal)east, _east.Minimum, _east.Maximum);
         _north.Value = Math.Clamp((decimal)north, _north.Minimum, _north.Maximum);
