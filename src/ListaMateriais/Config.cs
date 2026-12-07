@@ -465,6 +465,8 @@ internal static partial class Config
         Write("dwgPlace:" + Path.GetFileName(drawing).ToUpperInvariant(), string.Create(CultureInfo.InvariantCulture,
             $"{place.Place.Latitude};{place.Place.Longitude};{place.Place.Rotation};{place.EastMeters};{place.NorthMeters};{place.Street.Replace(';', ',')}"));
 
+    public static void ClearDwgPlace(string drawing) => Write("dwgPlace:" + Path.GetFileName(drawing).ToUpperInvariant(), string.Empty);
+
     private static string OffsetKey(string drawing) => "dwgOffset:" + Path.GetFileName(drawing).ToUpperInvariant();
 
     /// <summary>How the last map check was made: join distance and longest span, in meters, and whether spans are checked.</summary>

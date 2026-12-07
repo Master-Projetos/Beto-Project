@@ -479,6 +479,70 @@ public class LocalPlacerTests
         Assert.InRange(mx, -3, 3);
         Assert.InRange(my, -3, 3);
     }
+
+    [Theory]
+    [InlineData(138_000_000, -36_000_000, 2_000_000, 0.001)] // millimeters, no real coordinates
+    [InlineData(5000, 3000, 2000, 1)] // meters, no real coordinates
+    [InlineData(454_000, 7_463_000, 2000, 1)] // UTM in meters
+    [InlineData(454_000_000, 7_463_000_000, 2_000_000, 0.001)] // UTM in millimeters
+    public void FindsTheUnitWhateverWasChosenBefore(double x, double y, double size, double expected)
+    {
+        var drawing = new CadDrawing();
+        for (var i = 0; i < 20; i++)
+        {
+            var line = new CadEntity { Kind = CadKind.Path };
+            line.Points.Add(new CadPoint(x + size * i / 20, y));
+            line.Points.Add(new CadPoint(x + size * i / 20, y + size));
+            drawing.Model.Add(line);
+        }
+        double[] units = [1, 0.01, 0.001];
+        foreach (var chosen in new[] { 1, 0.001 })
+        {
+            var settings = new CadGeoSettings(false, 23, true, chosen, false, false, 0, 0);
+            Assert.Equal(expected, LocalPlacer.GuessUnit(drawing, settings, new HashSet<string> { "0" }, units));
+        }
+    }
+}
+
+public class StreetNameMatchTests
+{
+    [Theory]
+    [InlineData("Rua MIGUEL A. CARDOSO", "Rua Miguel Alves Cardoso", true)]
+    [InlineData("Avenida GENERAL GABRIEL DA FONSECA", "Avenida General Gabriel Rafael da Fonseca", true)]
+    [InlineData("Rua ERNESTO NAREZI", "Rua Ernesto Marezi", true)]
+    [InlineData("Rua DR. JOSE SILVA", "Rua Doutor José Silva", true)]
+    [InlineData("Avenida GENERAL", "Avenida General Gabriel da Fonseca", false)]
+    [InlineData("Rua SAO JOSE", "Rua São João", false)]
+    [InlineData("Rua SAO PEDRO", "", false)]
+    public void KnowsTheSameStreetWrittenInAnotherWay(string drawn, string map, bool same) => Assert.Equal(same, StreetAligner.SameStreet(drawn, map));
+}
+
+public class DrawingChoicesTests
+{
+    private static CadDrawing Drawing(double x, double y, double size)
+    {
+        var drawing = new CadDrawing();
+        var line = new CadEntity { Kind = CadKind.Path };
+        line.Points.AddRange([new CadPoint(x, y), new CadPoint(x + size, y + size)]);
+        drawing.Model.Add(line);
+        return drawing;
+    }
+
+    [Fact]
+    public void KnowsADrawingInDegrees()
+    {
+        Assert.True(LocalPlacer.InDegrees(Drawing(-45.5, -22.9, 0.02)));
+        Assert.False(LocalPlacer.InDegrees(Drawing(454_000, 7_463_000, 2000)));
+        Assert.False(LocalPlacer.InDegrees(Drawing(-50, -20, 800)));
+    }
+
+    [Fact]
+    public void CorrectsTheZoneByTheCity()
+    {
+        var settings = new CadGeoSettings(false, 22, true, 1, false, false, 0, 0);
+        Assert.Equal(23, LocalPlacer.GuessZone(Drawing(454_000, 7_463_000, 2000), settings, new HashSet<string> { "0" }, [(-22.958, -45.549)]));
+        Assert.Equal(22, LocalPlacer.GuessZone(Drawing(454_000, 7_463_000, 2000), settings, new HashSet<string> { "0" }, []));
+    }
 }
 
 public class PastedPointTests
