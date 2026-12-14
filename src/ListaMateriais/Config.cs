@@ -407,16 +407,15 @@ internal static partial class Config
         ["longitudeFirst"] = options.LongitudeFirst,
     });
 
-    /// <summary>How the last simple map was made: what it keeps; color name of the one-color cables; line width.</summary>
-    public static (Kmz.SimplifyMode Mode, string Color, int Width) LoadSimplifyOptions() =>
-        (ReadEnum("simplifyMode", Kmz.SimplifyMode.ByWidth), Read("simplifyCableColor", Kmz.MapColors.NeonName), Read("simplifyWidth", 10));
+    /// <summary>Thickness of the lines of the last Beta map.</summary>
+    public static int LoadSimplifyWidth() => Read("simplifyWidth", 4);
 
-    public static void SaveSimplifyOptions(Kmz.SimplifyMode mode, string color, int width)
-    {
-        Write("simplifyMode", mode.ToString());
-        Write("simplifyCableColor", color);
-        Write("simplifyWidth", width);
-    }
+    public static void SaveSimplifyWidth(int width) => Write("simplifyWidth", width);
+
+    /// <summary>The last city whose poles were searched.</summary>
+    public static string LoadPoleCity() => Read("poleCity", string.Empty);
+
+    public static void SavePoleCity(string city) => Write("poleCity", city);
 
     /// <summary>The color name the user gave to the cables of each original thickness.</summary>
     public static Dictionary<double, string> LoadWidthColors()

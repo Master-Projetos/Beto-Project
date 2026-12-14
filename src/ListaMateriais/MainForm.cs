@@ -14,6 +14,7 @@ internal sealed class MainForm : Form
     private readonly KmzPage _kmz;
     private readonly DwgPage _dwg;
     private readonly SimplifyPage _simplify;
+    private readonly PolesPage _poles;
     private readonly CheckPage _check;
     private readonly PresentationPage _presentation;
     private readonly SpreadsheetPage _spreadsheet;
@@ -30,7 +31,7 @@ internal sealed class MainForm : Form
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = Ui.BodyFont;
         ClientSize = new Size(960, 720);
-        MinimumSize = SizeFromClientSize(new Size(720, 520));
+        MinimumSize = SizeFromClientSize(new Size(720, 540));
         StartPosition = FormStartPosition.CenterScreen;
         KeyPreview = true;
 
@@ -40,6 +41,7 @@ internal sealed class MainForm : Form
         _kmz = new KmzPage();
         _dwg = new DwgPage();
         _simplify = new SimplifyPage();
+        _poles = new PolesPage();
         _check = new CheckPage();
         _presentation = new PresentationPage();
         _spreadsheet = new SpreadsheetPage();
@@ -54,7 +56,7 @@ internal sealed class MainForm : Form
             using var line = new Pen(Color.FromArgb(0xE0, 0xE0, 0xE0));
             e.Graphics.DrawLine(line, pane.Width - 1, 0, pane.Width - 1, pane.Height);
         };
-        foreach (var page in new Page[] { _generate, _kmz, _dwg, _simplify, _check, _presentation, _spreadsheet, templates, headers, new SettingsPage(), new AboutPage(_updates) })
+        foreach (var page in new Page[] { _generate, _kmz, _dwg, _simplify, _poles, _check, _presentation, _spreadsheet, templates, headers, new SettingsPage(), new AboutPage(_updates) })
         {
             var button = new NavButton(page.Glyph, page.Title);
             button.CheckedChanged += (_, _) =>
@@ -93,6 +95,7 @@ internal sealed class MainForm : Form
             : page == _kmz ? _kmz.MainButton
             : page == _dwg ? _dwg.MainButton
             : page == _simplify ? _simplify.MainButton
+            : page == _poles ? _poles.MainButton
             : page == _check ? _check.MainButton
             : page == _presentation ? _presentation.MainButton
             : page == _spreadsheet ? _spreadsheet.MainButton
@@ -132,7 +135,7 @@ internal sealed class MainForm : Form
     {
         if (keyData == (Keys.Control | Keys.O))
         {
-            if (Current != _generate && Current != _kmz && Current != _dwg && Current != _simplify && Current != _check && Current != _presentation
+            if (Current != _generate && Current != _kmz && Current != _dwg && Current != _simplify && Current != _poles && Current != _check && Current != _presentation
                 && Current != _spreadsheet)
                 GoTo(_generate);
             Current.Browse();

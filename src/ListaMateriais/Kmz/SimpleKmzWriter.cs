@@ -51,13 +51,17 @@ internal static class SimpleKmzWriter
             using var picture = zip.CreateEntry(IconPath(i), CompressionLevel.NoCompression).Open();
             picture.Write(MarkerIcon.Png(bitmap));
         }
-        if (legend && map.Layers.Count > 0)
+        if (legend && HasLegend(map))
         {
             using var bitmap = Legend(map);
             using var picture = zip.CreateEntry(LegendPath, CompressionLevel.NoCompression).Open();
             picture.Write(MarkerIcon.Png(bitmap));
         }
     }
+
+    /// <summary>Whether there is anything to write in the legend: the user may have cleared it all.</summary>
+    private static bool HasLegend(SimpleMap map) =>
+        map.Layers.Any(layer => layer.Name.Length > 0) || map.LegendTitle.Length > 0 || map.LegendText.Length > 0;
 
     private static string IconPath(int layer) => $"files/ponto{layer + 1}.png";
 
@@ -71,17 +75,17 @@ internal static class SimpleKmzWriter
             if (map.Outline && map.Layers[i].Lines.Count > 0)
                 document.Add(OutlineStyle(i, map.LineWidth));
         }
-        if (legend && map.Layers.Count > 0)
+        if (legend && HasLegend(map))
             document.Add(LegendOverlay());
 
         for (var i = 0; i < map.Layers.Count; i++)
         {
             var layer = map.Layers[i];
             var style = "#camada" + (i + 1);
-            var folder = new XElement(Kml + "Folder", new XElement(Kml + "name", KmzWriter.Clean(layer.Name)));
+            var folder = new XElement(Kml + "Folder", new XElement(Kml + "name", layer.Name.Length == 0 ? "Sem nome" : KmzWriter.Clean(layer.Name)));
             foreach (var place in layer.Points)
             {
-                var name = place.Count > 1 ? $"{layer.Name} ({place.Count})" : layer.Name;
+                var name = place.Count > 1 ? $"{layer.Name} ({place.Count})".Trim() : layer.Name;
                 folder.Add(Placemark(name, style, new XElement(Kml + "Point", Coordinates([place.Point]))));
             }
             // The dark edge goes first so that Google Earth draws the color on top of it.
@@ -131,7 +135,7 @@ internal static class SimpleKmzWriter
     /// <summary>Dark and a bit wider than the line: it shows as a thin edge on each side of it.</summary>
     internal static Color OutlineColor => Color.FromArgb(0xD9, 0x10, 0x10, 0x10);
 
-    internal static double OutlineWidth(double lineWidth) => lineWidth + Math.Max(4, Math.Round(lineWidth * 0.5));
+    internal static double OutlineWidth(double lineWidth) => lineWidth + (lineWidth < 6 ? 2 : Math.Max(4, Math.Round(lineWidth * 0.5)));
 
     private static XElement OutlineStyle(int index, double lineWidth) =>
         new(Kml + "Style", new XAttribute("id", "camada" + (index + 1) + OutlineSuffix),
@@ -162,21 +166,33 @@ internal static class SimpleKmzWriter
 
     // ---- Legend --------------------------------------------------------------------------------
 
-    /// <summary>A white card with one row per layer: its color drawn as it is on the map, then its name.</summary>
+    /// <summary>
+    /// A white card: the title, one row per named layer (its color drawn as it is on the map, then its
+    /// name) and the text of the user. Long texts wrap.
+    /// </summary>
     internal static Bitmap Legend(SimpleMap map)
     {
-        const int pad = 14, row = 34, swatch = 34, gap = 10;
+        const int pad = 14, minRow = 34, swatch = 34, gap = 10, maxText = 420 - pad * 2;
         using var titleFont = new Font("Segoe UI", 15, FontStyle.Bold, GraphicsUnit.Pixel);
         using var font = new Font("Segoe UI", 15, FontStyle.Regular, GraphicsUnit.Pixel);
-        int width;
+        var layers = map.Layers.Where(layer => layer.Name.Length > 0).ToList();
+        SizeF title, note;
+        List<SizeF> names;
         using (var measure = new Bitmap(1, 1))
         using (var g = Graphics.FromImage(measure))
         {
-            var widest = map.Layers.Max(layer => g.MeasureString(layer.Name, font).Width);
-            width = (int)Math.Ceiling(Math.Max(g.MeasureString("Legenda", titleFont).Width, swatch + gap + widest)) + pad * 2;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            SizeF Measure(string text, Font with, int limit) => text.Length == 0 ? SizeF.Empty : g.MeasureString(text, with, limit);
+            title = Measure(map.LegendTitle, titleFont, maxText);
+            note = Measure(map.LegendText, font, maxText);
+            names = [.. layers.Select(layer => Measure(layer.Name, font, maxText - swatch - gap))];
         }
-        width = Math.Min(width, 420);
-        var height = pad * 2 + 26 + row * map.Layers.Count;
+        // One pixel to spare: a text given exactly its measured width may wrap once more.
+        var content = (int)Math.Ceiling(Math.Max(Math.Max(title.Width, note.Width), names.Count == 0 ? 0 : swatch + gap + names.Max(n => n.Width))) + 1;
+        var titleHeight = title.Height > 0 ? (int)Math.Ceiling(title.Height) + 6 : 0;
+        var rows = names.Select(n => Math.Max(minRow, (int)Math.Ceiling(n.Height) + 8)).ToList();
+        var noteHeight = note.Height > 0 ? (int)Math.Ceiling(note.Height) + 6 : 0;
+        var (width, height) = (content + pad * 2, pad * 2 + titleHeight + rows.Sum() + noteHeight);
 
         var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bitmap))
@@ -191,16 +207,17 @@ internal static class SimpleKmzWriter
                 g.DrawPath(edge, card);
             }
             using var text = new SolidBrush(Color.FromArgb(0x21, 0x21, 0x21));
-            g.DrawString("Legenda", titleFont, text, pad, pad - 2);
-            var format = new StringFormat { LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
-            for (var i = 0; i < map.Layers.Count; i++)
+            g.DrawString(map.LegendTitle, titleFont, text, new RectangleF(pad, pad - 2, content, titleHeight + 2));
+            using var format = new StringFormat { LineAlignment = StringAlignment.Center };
+            var top = pad + titleHeight;
+            for (var i = 0; i < layers.Count; i++)
             {
-                var layer = map.Layers[i];
-                var top = pad + 26 + i * row;
-                var box = new RectangleF(pad, top + (row - swatch) / 2f + 4, swatch, swatch - 8);
-                DrawSwatch(g, layer, box, (float)Math.Clamp(map.LineWidth, 4, 12), map.Outline);
-                g.DrawString(layer.Name, font, text, new RectangleF(pad + swatch + gap, top, width - pad * 2 - swatch - gap, row), format);
+                var box = new RectangleF(pad, top + (rows[i] - swatch) / 2f + 4, swatch, swatch - 8);
+                DrawSwatch(g, layers[i], box, (float)Math.Clamp(map.LineWidth, 2, 12), map.Outline);
+                g.DrawString(layers[i].Name, font, text, new RectangleF(pad + swatch + gap, top, content - swatch - gap, rows[i]), format);
+                top += rows[i];
             }
+            g.DrawString(map.LegendText, font, text, new RectangleF(pad, top + 4, content, noteHeight + 2));
         }
         return bitmap;
     }

@@ -5,42 +5,29 @@ namespace ListaMateriais.Pages;
 
 /// <summary>
 /// "KMZ de Beta": turns a busy technical KMZ (thousands of points, lines in short pieces, dozens of
-/// colors, tables of data) into a map anyone can read. By default the cables are painted by the thickness
-/// they had, and the user checks what else shows; the other modes keep only the cables in one color, or
-/// every group, each in its own color.
+/// colors, tables of data) into a map anyone can read. One list says it all: what shows, in which color,
+/// and what the legend calls it. A folder of cables opens into its cables, each with its own choices.
 /// </summary>
 internal sealed class SimplifyPage : Page
 {
     private const string GenerateText = "Gerar KMZ de Beta";
-    private static readonly int[] Widths = [6, 10, 14];
+    private const int OpenColumn = 0, ShowColumn = 1, ColorColumn = 2, NameColumn = 3, CountColumn = 4, OriginColumn = 5;
+    private static readonly int[] Widths = [2, 3, 4, 6, 10, 14];
 
     private readonly DropZone _drop = new() { Prompt = "Arraste o KMZ aqui" };
-    private readonly RadioButton _byWidth = new() { Text = "Cabos pintados por espessura", AutoSize = true, Margin = new Padding(0, 0, 18, 0) };
-    private readonly RadioButton _cablesOnly = new() { Text = "Só os cabos, numa cor só", AutoSize = true, Margin = new Padding(0, 0, 18, 0) };
-    private readonly RadioButton _everything = new() { Text = "Tudo, um grupo por pasta e cor", AutoSize = true };
-    private readonly ComboBox _color = new() { DropDownStyle = ComboBoxStyle.DropDownList, DrawMode = DrawMode.OwnerDrawFixed, Width = 150 };
-    private readonly ComboBox _width = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130 };
-    private readonly FlowLayoutPanel _cableOptions;
-    private readonly ListView _widths = new()
-    {
-        View = View.Details, CheckBoxes = true, FullRowSelect = true, HideSelection = false, LabelEdit = true,
-        HeaderStyle = ColumnHeaderStyle.Nonclickable, Height = 112,
-    };
-    private readonly ComboBox _paint = new() { DropDownStyle = ComboBoxStyle.DropDownList, DrawMode = DrawMode.OwnerDrawFixed, Width = 150, Enabled = false };
-    private readonly FlowLayoutPanel _paintOptions;
-    private readonly WrapLabel _widthsHint = Ui.Hint("Espessura que o cabo tem no mapa original. Selecione uma (ou várias, com Ctrl) e escolha a cor; " +
-                                                     "desmarque a que não deve aparecer.");
+    private readonly ComboBox _scope = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 210 };
+    private readonly Button _paintScope = Ui.Secondary(new Button { Text = "Escolher cor...", AutoSize = true, Enabled = false });
+    private readonly ItemGrid _grid = new();
     private readonly Button _checkAll = Ui.Secondary(new Button { Text = "Marcar tudo", AutoSize = true });
     private readonly Button _checkNone = Ui.Secondary(new Button { Text = "Desmarcar tudo", AutoSize = true });
-    private readonly ListView _groups = new()
-    {
-        View = View.Details, CheckBoxes = true, FullRowSelect = true,
-        HeaderStyle = ColumnHeaderStyle.Nonclickable, MinimumSize = new Size(0, 120),
-    };
-    private readonly WrapLabel _groupsHint = Ui.Hint(string.Empty);
-    private readonly ImageList _swatches = new() { ImageSize = new Size(16, 16), ColorDepth = ColorDepth.Depth32Bit };
-    private readonly ComboBox _level = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260 };
+    private readonly ComboBox _width = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 200 };
+    private readonly ComboBox _level = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 200 };
     private readonly CheckBox _legend = new() { Text = "Desenhar a legenda no canto do mapa", AutoSize = true, Checked = true };
+    private readonly TextBox _legendTitle = new() { Text = "Legenda", PlaceholderText = "Título da legenda" };
+    private readonly TextBox _legendText = new()
+    {
+        PlaceholderText = "Texto livre embaixo da legenda (opcional)", Multiline = true, AcceptsReturn = true, Height = 48, ScrollBars = ScrollBars.Vertical,
+    };
     private readonly WrapLabel _summary = new() { ForeColor = Ui.Muted };
     private readonly Button _generate = Ui.Primary(new Button { Text = GenerateText, Font = Ui.BigButtonFont, Height = 44, Enabled = false });
     private readonly ProgressBar _progress = new() { Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 25, Height = 4, Visible = false };
@@ -50,23 +37,56 @@ internal sealed class SimplifyPage : Page
     private string? _path;
     private string? _lastOutput;
     private MapContent? _content;
-    private MapGrouping? _grouping;
     private SimpleMap? _map;
+    private List<Item> _items = [];
 
-    /// <summary>Per group of <see cref="_grouping"/>: the name it gets and whether it is on the map.</summary>
-    private string[] _names = [];
-    private bool[] _shown = [];
-
-    /// <summary>Same as <see cref="_shown"/> for the by-thickness mode, where points and areas start out of the map.</summary>
-    private bool[] _shownByWidth = [];
-
-    /// <summary>The thicknesses of the lines of each group, for the list.</summary>
-    private double[][] _groupWidths = [];
-
-    /// <summary>One per thickness found on the map, in the order of the rows of <see cref="_widths"/>.</summary>
-    private WidthChoice[] _widthChoices = [];
-    private bool _loading;
+    /// <summary>The thickness each entry of <see cref="_scope"/> paints; null for every cable.</summary>
+    private double?[] _scopes = [];
+    private bool _recomputePending;
     private bool _busy;
+
+    /// <summary>A row of the list: a group of the map or, inside it, one of its cables.</summary>
+    private sealed class Item
+    {
+        public required MapGroup Group { get; init; }
+        public Item? Parent { get; init; }
+
+        /// <summary>The cable, for a row inside a group.</summary>
+        public int Feature { get; init; } = -1;
+        public required string Name { get; set; }
+        public required Color Color { get; set; }
+        public required bool Show { get; set; }
+
+        /// <summary>Made the first time the group is opened; until then its cables are all like the group.</summary>
+        public List<Item> Cables { get; set; } = [];
+        public bool Open { get; set; }
+        public bool CanOpen => Parent is null && Group.Kind == FeatureKind.Line && Group.Features.Count > 1;
+        public bool ManyColors => Cables.Select(c => c.Color).Distinct().Skip(1).Any();
+    }
+
+    /// <summary>The list itself, drawn without flicker.</summary>
+    private sealed class ItemGrid : DataGridView
+    {
+        public ItemGrid()
+        {
+            DoubleBuffered = true;
+            AllowUserToAddRows = AllowUserToDeleteRows = AllowUserToResizeRows = AllowUserToOrderColumns = false;
+            RowHeadersVisible = false;
+            SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            EditMode = DataGridViewEditMode.EditOnKeystrokeOrF2;
+            BackgroundColor = Color.White;
+            BorderStyle = BorderStyle.FixedSingle;
+            CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
+            GridColor = Color.FromArgb(0xE6, 0xE6, 0xE6);
+            EnableHeadersVisualStyles = false;
+            ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
+            ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+            ColumnHeadersDefaultCellStyle.BackColor = ColumnHeadersDefaultCellStyle.SelectionBackColor = Ui.Pane;
+            DefaultCellStyle.SelectionBackColor = Color.FromArgb(0xDC, 0xEB, 0xF3);
+            DefaultCellStyle.SelectionForeColor = Color.Black;
+            MinimumSize = new Size(0, 200);
+        }
+    }
 
     public override string Title => "KMZ de &Beta";
     public override string Glyph => "";
@@ -76,134 +96,57 @@ internal sealed class SimplifyPage : Page
 
     public SimplifyPage()
     {
-        var (mode, colorName, width) = Config.LoadSimplifyOptions();
-        _byWidth.Checked = mode == SimplifyMode.ByWidth;
-        _cablesOnly.Checked = mode == SimplifyMode.CablesOnly;
-        _everything.Checked = mode == SimplifyMode.Everything;
-        foreach (var (name, _) in MapColors.Choices)
-        {
-            _color.Items.Add(Capital(name));
-            _paint.Items.Add(Capital(name));
-        }
-        var colorIndex = MapColors.Choices.ToList().FindIndex(c => c.Name == colorName);
-        _color.SelectedIndex = colorIndex >= 0 ? colorIndex : MapColors.Choices.ToList().FindIndex(c => c.Name == MapColors.NeonName);
-        _width.Items.AddRange(["Grossos", "Bem grossos", "Grossíssimos"]);
-        var widthIndex = Array.IndexOf(Widths, width);
-        _width.SelectedIndex = widthIndex >= 0 ? widthIndex : 1;
-        _cableOptions = Stack.Flow(new Label { Text = "Cor:", AutoSize = true, Margin = new Padding(0, 6, 6, 0) }, _color);
-        _paintOptions = Stack.Flow(
-            new Label { Text = "Pintar a espessura selecionada de:", AutoSize = true, Margin = new Padding(0, 6, 6, 0) }, _paint);
-        _widths.SmallImageList = _swatches;
-        _widths.Columns.Add("Nome no mapa novo", 240);
-        _widths.Columns.Add("Espessura", 90, HorizontalAlignment.Right);
-        _widths.Columns.Add("Quantos", 80, HorizontalAlignment.Right);
-        _widths.Columns.Add("Cor", 160);
-
+        _width.Items.AddRange(["Mode (pequeno)", "Molinho (um pouco maior)", "Mediano (normal)", "Grosso", "Bem grosso", "Grossíssimo"]);
+        var width = Array.IndexOf(Widths, Config.LoadSimplifyWidth());
+        _width.SelectedIndex = width >= 0 ? width : Array.IndexOf(Widths, 4);
         _level.Items.AddRange(["Pouco (só junta e limpa)", "Médio", "Bastante (bem resumido)"]);
         _level.SelectedIndex = 1;
-        _groups.SmallImageList = _swatches;
-        _groups.Columns.Add("Nome no mapa novo", 240);
-        _groups.Columns.Add("O que é", 90);
-        _groups.Columns.Add("Quantos", 80, HorizontalAlignment.Right);
-        _groups.Columns.Add("No mapa original", 220);
-        _groups.ClientSizeChanged += (_, _) => _groups.Columns[3].Width =
-            Math.Max(120, _groups.ClientSize.Width - _groups.Columns[0].Width - _groups.Columns[1].Width - _groups.Columns[2].Width);
+        BuildColumns();
 
         SetContent(new Stack()
-            .Title("KMZ de Beta", "Limpa um KMZ técnico, pinta os cabos pela espessura e deixa só o que você escolher. " +
-                                  "Descrições, tabelas e códigos ficam de fora.")
+            .Title("KMZ de Beta", "Marque o que aparece, clique na cor para trocar e escreva o nome que quiser na legenda.")
             .Add(_drop, bottom: 14)
-            .Caption("O que fica no mapa")
-            .Add(Stack.Flow(_byWidth, _cablesOnly, _everything), bottom: 6)
-            .Add(_widthsHint, bottom: 6)
-            .Add(_widths, bottom: 6)
-            .Add(_paintOptions, bottom: 10)
-            .Add(_groupsHint, bottom: 6)
-            .Add(_groups, fill: true)
-            .Add(Stack.Flow(_checkAll, _checkNone), top: 6)
-            .Add(_cableOptions, top: 6)
+            .Add(_grid, fill: true)
+            .Add(Stack.Flow(_checkAll, _checkNone,
+                new Label { Text = "Pintar de uma vez:", AutoSize = true, Margin = new Padding(18, 8, 6, 0) }, _scope, _paintScope), top: 6)
             .Add(Stack.Flow(
-                new Label { Text = "Espessura no mapa novo:", AutoSize = true, Margin = new Padding(0, 6, 6, 0) }, _width), top: 10)
-            .Add(Stack.Flow(new Label { Text = "Quanto simplificar:", AutoSize = true, Margin = new Padding(0, 6, 8, 0) }, _level), top: 6)
-            .Add(_legend, top: 6)
+                new Label { Text = "Espessura:", AutoSize = true, Margin = new Padding(0, 6, 6, 0) }, _width,
+                new Label { Text = "Simplificar:", AutoSize = true, Margin = new Padding(18, 6, 6, 0) }, _level), top: 8)
+            .Add(_legend, top: 8)
+            .Add(_legendTitle, top: 4)
+            .Add(_legendText, top: 4)
             .Add(_summary, top: 8)
             .Add(_generate, top: 10)
             .Add(_progress, top: 4)
-            .Add(Stack.Flow(_openOutput, _showOutput), top: 8), 940);
+            .Add(Stack.Flow(_openOutput, _showOutput), top: 8), 760);
 
         _drop.Activated += (_, _) => Browse();
-        foreach (var option in new[] { _byWidth, _cablesOnly, _everything })
+        _grid.CellClick += (_, e) => ClickCell(e.RowIndex, e.ColumnIndex);
+        _grid.CellMouseClick += (_, e) =>
         {
-            // The one unchecked fires too: only the one now checked counts.
-            option.CheckedChanged += (_, _) =>
+            // The right button keeps the selection: it paints every selected row at once.
+            if (e.Button == MouseButtons.Right && e.RowIndex >= 0)
             {
-                if (!option.Checked)
-                    return;
-                ShowMode();
-                FillGroups();
-                SaveOptions();
-            };
-        }
-        _color.DrawItem += DrawColor;
-        _paint.DrawItem += DrawColor;
-        _paint.SelectionChangeCommitted += (_, _) => PaintSelected();
-        _widths.SelectedIndexChanged += (_, _) => ShowPaint();
-        _widths.ItemChecked += (_, e) =>
-        {
-            if (_loading || e.Item.Tag is not int index)
-                return;
-            _widthChoices[index] = _widthChoices[index] with { Show = e.Item.Checked };
-            Recompute();
-        };
-        _widths.AfterLabelEdit += (_, e) =>
-        {
-            if (e.Label is null)
-                return;
-            if (string.IsNullOrWhiteSpace(e.Label))
-            {
-                e.CancelEdit = true;
-                return;
+                if (!_grid.Rows[e.RowIndex].Selected)
+                    _grid.CurrentCell = _grid[ColorColumn, e.RowIndex];
+                PickColor(SelectedItems(), Cursor.Position);
             }
-            _widthChoices[e.Item] = _widthChoices[e.Item] with { Name = e.Label.Trim() };
-            BeginInvoke(Recompute);
         };
-        _checkAll.Click += (_, _) => CheckGroups(true);
-        _checkNone.Click += (_, _) => CheckGroups(false);
-        _color.SelectedIndexChanged += (_, _) =>
-        {
-            Recompute();
-            SaveOptions();
-        };
+        _grid.CellPainting += PaintCell;
+        _grid.CellEndEdit += (_, e) => Rename(e.RowIndex);
+        _grid.KeyDown += GridKey;
+        _grid.HandleCreated += (_, _) => ScaleGrid();
+        _grid.DpiChangedAfterParent += (_, _) => ScaleGrid();
+        _checkAll.Click += (_, _) => CheckAll(true);
+        _checkNone.Click += (_, _) => CheckAll(false);
+        _paintScope.Click += (_, _) => PaintScope();
         _width.SelectedIndexChanged += (_, _) =>
         {
+            Config.TrySave(() => Config.SaveSimplifyWidth(Widths[_width.SelectedIndex]));
             Recompute();
-            SaveOptions();
-        };
-        _groups.ItemChecked += (_, e) =>
-        {
-            if (_loading || e.Item.Tag is not int group)
-                return;
-            Shown[group] = e.Item.Checked;
-            Recompute();
-        };
-        // Painted by thickness, the lines take the name of their thickness, not of their group.
-        _groups.BeforeLabelEdit += (_, e) =>
-            e.CancelEdit = Mode == SimplifyMode.ByWidth && _groups.Items[e.Item].Tag is int group && _grouping?.Groups[group].Kind == FeatureKind.Line;
-        _groups.AfterLabelEdit += (_, e) =>
-        {
-            if (e.Label is null || _groups.Items[e.Item].Tag is not int group)
-                return;
-            if (string.IsNullOrWhiteSpace(e.Label))
-            {
-                e.CancelEdit = true;
-                return;
-            }
-            _names[group] = e.Label.Trim();
-            // The list shows the new name only after this event: recompute once it is in.
-            BeginInvoke(Recompute);
         };
         _level.SelectedIndexChanged += (_, _) => Recompute();
-        _legend.CheckedChanged += (_, _) => Recompute();
+        _legend.CheckedChanged += (_, _) => _legendTitle.Enabled = _legendText.Enabled = _legend.Checked;
         _generate.Click += (_, _) => Generate();
         _openOutput.Click += (_, _) => OpenOutput();
         _showOutput.Click += (_, _) =>
@@ -211,115 +154,313 @@ internal sealed class SimplifyPage : Page
             if (_lastOutput is not null)
                 Ui.ShowInFolder(_lastOutput);
         };
-        ShowMode();
         ShowSummary();
     }
 
-    private SimplifyMode Mode => _byWidth.Checked ? SimplifyMode.ByWidth : _cablesOnly.Checked ? SimplifyMode.CablesOnly : SimplifyMode.Everything;
+    // ---- The list ------------------------------------------------------------------------------
 
-    private bool CablesOnly => Mode == SimplifyMode.CablesOnly;
-
-    private bool[] Shown => Mode == SimplifyMode.ByWidth ? _shownByWidth : _shown;
-
-    private static string Capital(string name) => char.ToUpperInvariant(name[0]) + name[1..];
-
-    private Color CableColor => MapColors.Choices[Math.Max(0, _color.SelectedIndex)].Color;
-
-    private void ShowMode()
+    private void BuildColumns()
     {
-        _widthsHint.Visible = _widths.Visible = _paintOptions.Visible = Mode == SimplifyMode.ByWidth;
-        _cableOptions.Visible = CablesOnly;
-        _groups.LabelEdit = !CablesOnly;
-        _groupsHint.Text = Mode == SimplifyMode.ByWidth
-            ? "O que aparece no KMZ: os cabos já vêm marcados. Marque também os pontos e áreas que quiser manter " +
-              "(CTO, CEO, postes...) e desmarque as linhas que não são cabos."
-            : CablesOnly
-            ? "Todas as linhas do mapa entram como cabos; pontos (CTO, CEO, caixas, postes) e áreas ficam de fora. " +
-              "Desmarque as linhas que não são cabos."
-            : "Cada linha vira um item da legenda. Para trocar o nome, selecione e aperte F2. Itens com o mesmo " +
-              "nome viram um só. Desmarque o que não precisa aparecer.";
+        _grid.Columns.AddRange(
+            new DataGridViewTextBoxColumn { ReadOnly = true, Resizable = DataGridViewTriState.False },
+            new DataGridViewCheckBoxColumn { ReadOnly = true, Resizable = DataGridViewTriState.False },
+            new DataGridViewTextBoxColumn { HeaderText = "Cor", ReadOnly = true },
+            new DataGridViewTextBoxColumn { HeaderText = "Nome na legenda", AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, FillWeight = 55 },
+            new DataGridViewTextBoxColumn { HeaderText = "Quantos", ReadOnly = true },
+            new DataGridViewTextBoxColumn { HeaderText = "No mapa original", ReadOnly = true, AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, FillWeight = 45 });
+        _grid.Columns[CountColumn].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+        _grid.Columns[CountColumn].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleRight;
+        foreach (DataGridViewColumn column in _grid.Columns)
+            column.SortMode = DataGridViewColumnSortMode.NotSortable;
+        _grid.Columns[OriginColumn].DefaultCellStyle.ForeColor = Ui.Muted;
     }
 
-    private void SaveOptions()
+    /// <summary>The grid does not follow the scale of the screen by itself.</summary>
+    private void ScaleGrid()
     {
-        if (_color.SelectedIndex < 0 || _width.SelectedIndex < 0)
+        _grid.ColumnHeadersHeight = LogicalToDeviceUnits(30);
+        _grid.RowTemplate.Height = LogicalToDeviceUnits(30);
+        foreach (DataGridViewRow row in _grid.Rows)
+            row.Height = _grid.RowTemplate.Height;
+        _grid.Columns[OpenColumn].Width = LogicalToDeviceUnits(28);
+        _grid.Columns[ShowColumn].Width = LogicalToDeviceUnits(32);
+        _grid.Columns[ColorColumn].Width = LogicalToDeviceUnits(140);
+        _grid.Columns[CountColumn].Width = LogicalToDeviceUnits(80);
+    }
+
+    private static Item? ItemOf(DataGridViewRow row) => row.Tag as Item;
+
+    private List<Item> SelectedItems() => [.. _grid.SelectedRows.Cast<DataGridViewRow>().Select(ItemOf).OfType<Item>()];
+
+    private DataGridViewRow RowFor(Item item)
+    {
+        var row = (DataGridViewRow)_grid.RowTemplate.Clone();
+        var feature = item.Parent is null ? null : _content!.Features[item.Feature];
+        var origin = feature is null ? Origin(item.Group) : feature.Name.Length == 0 ? "(sem nome)" : feature.Name;
+        var count = feature is null ? item.Group.Features.Count.ToString("N0") : $"{MapSimplifier.Length(feature.Points):N0} m";
+        row.CreateCells(_grid, string.Empty, item.Show, string.Empty, item.Name, count, origin);
+        row.Tag = item;
+        return row;
+    }
+
+    private static string Origin(MapGroup group)
+    {
+        var kind = group.Kind switch { FeatureKind.Point => "pontos", FeatureKind.Line => $"espessura {group.Width:0.##}", _ => "áreas" };
+        return $"{(group.Folder.Length == 0 ? "(sem pasta)" : group.Folder)} · {kind}";
+    }
+
+    private void FillGrid()
+    {
+        _grid.Rows.Clear();
+        _grid.Rows.AddRange([.. _items.Select(RowFor)]);
+    }
+
+    private void ClickCell(int row, int column)
+    {
+        // With Ctrl or Shift the click is only choosing rows.
+        if (row < 0 || (ModifierKeys & (Keys.Control | Keys.Shift)) != 0 || ItemOf(_grid.Rows[row]) is not { } item)
             return;
-        Config.TrySave(() => Config.SaveSimplifyOptions(Mode, MapColors.Choices[_color.SelectedIndex].Name, Widths[_width.SelectedIndex]));
+        switch (column)
+        {
+            case OpenColumn when item.CanOpen:
+                Toggle(row, item);
+                break;
+            case ShowColumn:
+                SetShown([item], !item.Show);
+                break;
+            case ColorColumn:
+                var cell = _grid.GetCellDisplayRectangle(column, row, cutOverflow: false);
+                PickColor([item], _grid.PointToScreen(new Point(cell.Left, cell.Bottom)));
+                break;
+            case NameColumn:
+                _grid.BeginEdit(selectAll: true);
+                break;
+        }
     }
 
-    /// <summary>The color box shows the color of the selected thickness; none when several differ.</summary>
-    private void ShowPaint()
+    private void GridKey(object? sender, KeyEventArgs e)
     {
-        var colors = _widths.SelectedIndices.Cast<int>().Select(i => _widthChoices[i].Color).Distinct().ToList();
-        _paint.Enabled = colors.Count > 0;
-        _paint.SelectedIndex = colors.Count == 1 ? MapColors.Choices.ToList().FindIndex(c => c.Color == colors[0]) : -1;
-    }
-
-    private void PaintSelected()
-    {
-        if (_paint.SelectedIndex < 0 || _widths.SelectedIndices.Count == 0)
+        if (_grid.CurrentCell is not { } cell || ItemOf(_grid.Rows[cell.RowIndex]) is not { } item)
             return;
-        var (name, color) = MapColors.Choices[_paint.SelectedIndex];
-        var saved = Config.LoadWidthColors();
-        foreach (int index in _widths.SelectedIndices)
+        if (e.KeyData == Keys.Space)
+            SetShown(SelectedItems(), !item.Show);
+        else if (e.KeyData is Keys.F4 or (Keys.Alt | Keys.Down))
+            PickColor(SelectedItems(), _grid.PointToScreen(_grid.GetCellDisplayRectangle(ColorColumn, cell.RowIndex, cutOverflow: false).Location));
+        else if (e.KeyData == Keys.F2)
         {
-            _widthChoices[index] = _widthChoices[index] with { Color = color };
-            _widths.Items[index].SubItems[3].Text = Capital(name);
-            saved[_widthChoices[index].Width] = name;
+            _grid.CurrentCell = _grid[NameColumn, cell.RowIndex];
+            _grid.BeginEdit(selectAll: true);
         }
-        Config.TrySave(() => Config.SaveWidthColors(saved));
-        Recompute();
-    }
-
-    private void FillWidths(MapContent content)
-    {
-        var counts = content.Features.Where(f => f.Kind == FeatureKind.Line).GroupBy(f => f.Width).OrderBy(g => g.Key).ToList();
-        var names = MapColors.ForWidths([.. counts.Select(g => g.Key)], Config.LoadWidthColors());
-        _loading = true;
-        _widths.BeginUpdate();
-        _widths.Items.Clear();
-        _widthChoices = [.. counts.Select((g, i) => new WidthChoice(g.Key, $"Cabos espessura {g.Key:0.##}",
-            MapColors.Choices.First(c => c.Name == names[i]).Color, true))];
-        for (var i = 0; i < counts.Count; i++)
-        {
-            _widths.Items.Add(new ListViewItem([_widthChoices[i].Name, $"{counts[i].Key:0.##}", counts[i].Count().ToString("N0"), Capital(names[i])])
-                { Checked = true, Tag = i });
-        }
-        _widths.EndUpdate();
-        _loading = false;
-        if (_widths.Items.Count > 0)
-            _widths.Items[0].Selected = true;
-        ShowPaint();
-    }
-
-    private void CheckGroups(bool check)
-    {
-        _loading = true;
-        foreach (ListViewItem item in _groups.Items)
-        {
-            item.Checked = check;
-            if (item.Tag is int group)
-                Shown[group] = check;
-        }
-        _loading = false;
-        Recompute();
-    }
-
-    private void DrawColor(object? sender, DrawItemEventArgs e)
-    {
-        if (e.Index < 0)
+        else if ((e.KeyData == Keys.Right && item is { CanOpen: true, Open: false }) || (e.KeyData == Keys.Left && item.Open))
+            Toggle(cell.RowIndex, item);
+        else
             return;
-        e.DrawBackground();
-        var side = e.Bounds.Height - 6;
-        var swatch = new Rectangle(e.Bounds.Left + 4, e.Bounds.Top + 3, side, side);
-        using (var fill = new SolidBrush(MapColors.Choices[e.Index].Color))
-            e.Graphics.FillRectangle(fill, swatch);
-        e.Graphics.DrawRectangle(Pens.Gray, swatch);
-        var text = Rectangle.FromLTRB(swatch.Right + 6, e.Bounds.Top, e.Bounds.Right, e.Bounds.Bottom);
-        TextRenderer.DrawText(e.Graphics, Capital(MapColors.Choices[e.Index].Name), e.Font ?? Font, text, e.ForeColor,
-            TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
-        e.DrawFocusRectangle();
+        e.Handled = e.SuppressKeyPress = true;
     }
+
+    /// <summary>Shows or hides the cables of a group under it.</summary>
+    private void Toggle(int row, Item item)
+    {
+        if (item.Open)
+        {
+            item.Open = false;
+            // Filled again: taking thousands of rows out one by one is slow.
+            var top = _grid.FirstDisplayedScrollingRowIndex;
+            Refill();
+            _grid.CurrentCell = _grid[NameColumn, row];
+            _grid.FirstDisplayedScrollingRowIndex = Math.Min(top, row);
+            return;
+        }
+        if (item.Cables.Count == 0)
+        {
+            item.Cables = [.. item.Group.Features.Select(feature => new Item
+            {
+                Group = item.Group, Parent = item, Feature = feature, Name = item.Name, Color = item.Color, Show = item.Show,
+            })];
+        }
+        item.Open = true;
+        _grid.Rows.InsertRange(row + 1, [.. item.Cables.Select(RowFor)]);
+        _grid.InvalidateRow(row);
+    }
+
+    private void Refill()
+    {
+        _grid.Rows.Clear();
+        _grid.Rows.AddRange([.. _items.SelectMany(item => item.Open ? item.Cables.Prepend(item) : [item]).Select(RowFor)]);
+    }
+
+    private void SetShown(IReadOnlyList<Item> items, bool show)
+    {
+        foreach (var item in items)
+        {
+            item.Show = show;
+            foreach (var cable in item.Cables)
+                cable.Show = show;
+            if (item.Parent is { } parent)
+                parent.Show = parent.Cables.Any(c => c.Show);
+        }
+        Changed();
+    }
+
+    private void SetColor(IReadOnlyList<Item> items, Color color)
+    {
+        foreach (var item in items)
+        {
+            item.Color = color;
+            foreach (var cable in item.Cables)
+                cable.Color = color;
+            // With every cable in one color, that is the color of the group.
+            if (item.Parent is { ManyColors: false } parent)
+                parent.Color = color;
+        }
+        Changed();
+    }
+
+    private void Rename(int row)
+    {
+        if (row < 0 || ItemOf(_grid.Rows[row]) is not { } item)
+            return;
+        var name = (_grid[NameColumn, row].Value as string ?? string.Empty).Trim();
+        if (name == item.Name)
+            return;
+        // The cables that still had the name of the group follow it; the ones given a name keep theirs.
+        foreach (var cable in item.Cables.Where(c => c.Name == item.Name))
+            cable.Name = name;
+        item.Name = name;
+        Changed();
+    }
+
+    private void CheckAll(bool show) => SetShown(_items, show);
+
+    /// <summary>Brings the rows up to date and makes the map again, once the event in course is over.</summary>
+    private void Changed()
+    {
+        foreach (DataGridViewRow row in _grid.Rows)
+        {
+            if (ItemOf(row) is not { } item)
+                continue;
+            if (!Equals(row.Cells[ShowColumn].Value, item.Show))
+                row.Cells[ShowColumn].Value = item.Show;
+            if (!row.Cells[NameColumn].IsInEditMode && !Equals(row.Cells[NameColumn].Value, item.Name))
+                row.Cells[NameColumn].Value = item.Name;
+        }
+        _grid.Invalidate();
+        if (_recomputePending || !IsHandleCreated)
+            return;
+        _recomputePending = true;
+        BeginInvoke(() =>
+        {
+            _recomputePending = false;
+            Recompute();
+        });
+    }
+
+    private void PaintCell(object? sender, DataGridViewCellPaintingEventArgs e)
+    {
+        if (e.RowIndex < 0 || e.Graphics is not { } g || ItemOf(_grid.Rows[e.RowIndex]) is not { } item)
+            return;
+        if (e.ColumnIndex == OpenColumn)
+        {
+            e.PaintBackground(e.CellBounds, (e.State & DataGridViewElementStates.Selected) != 0);
+            if (item.CanOpen)
+                TextRenderer.DrawText(g, item.Open ? "▾" : "▸", Ui.ListFont, e.CellBounds, Ui.Accent,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            e.Handled = true;
+            return;
+        }
+        if (e.ColumnIndex != ColorColumn)
+            return;
+
+        // Drawn as a box to choose from: the color, its name and the arrow.
+        e.PaintBackground(e.CellBounds, (e.State & DataGridViewElementStates.Selected) != 0);
+        var gap = LogicalToDeviceUnits(4);
+        var box = Rectangle.Inflate(e.CellBounds, -gap, -gap);
+        g.FillRectangle(Brushes.White, box);
+        using (var edge = new Pen(Ui.Border))
+            g.DrawRectangle(edge, box);
+        var side = box.Height - gap * 2;
+        var swatch = new Rectangle(box.Left + gap, box.Top + gap, side, side);
+        var many = item.ManyColors;
+        if (!many)
+        {
+            using var fill = new SolidBrush(item.Show ? item.Color : Color.FromArgb(0x50, item.Color));
+            g.FillRectangle(fill, swatch);
+            g.DrawRectangle(Pens.Gray, swatch);
+        }
+        var arrow = new Rectangle(box.Right - LogicalToDeviceUnits(18), box.Top, LogicalToDeviceUnits(18), box.Height);
+        TextRenderer.DrawText(g, "▾", Font, arrow, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        var left = many ? box.Left + gap : swatch.Right + gap;
+        TextRenderer.DrawText(g, many ? "Várias" : Capital(MapColors.ChoiceName(item.Color)), Font,
+            Rectangle.FromLTRB(left, box.Top, arrow.Left, box.Bottom), item.Show ? Color.Black : Ui.Muted,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+        e.Handled = true;
+    }
+
+    // ---- Colors --------------------------------------------------------------------------------
+
+    private static string Capital(string name) => name.Length == 0 ? name : char.ToUpperInvariant(name[0]) + name[1..];
+
+    private void PickColor(IReadOnlyList<Item> items, Point where)
+    {
+        if (items.Count > 0)
+            PickColor(where, items[0].Color, color => SetColor(items, color));
+    }
+
+    /// <summary>Opens the list of colors; the last entry lets the user make any other.</summary>
+    private void PickColor(Point where, Color current, Action<Color> picked)
+    {
+        var side = LogicalToDeviceUnits(16);
+        var menu = new ContextMenuStrip { ImageScalingSize = new Size(side, side), Font = Font };
+        foreach (var (name, color) in MapColors.Choices)
+        {
+            var image = new Bitmap(side, side);
+            using (var g = Graphics.FromImage(image))
+            using (var fill = new SolidBrush(color))
+            {
+                g.FillRectangle(fill, 0, 0, side - 1, side - 1);
+                g.DrawRectangle(Pens.Gray, 0, 0, side - 1, side - 1);
+            }
+            menu.Items.Add(Capital(name), image, (_, _) => picked(color));
+        }
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Outra cor...", null, (_, _) =>
+        {
+            using var dialog = new ColorDialog { FullOpen = true, Color = current };
+            if (dialog.ShowDialog(FindForm()) == DialogResult.OK)
+                picked(Color.FromArgb(dialog.Color.R, dialog.Color.G, dialog.Color.B));
+        });
+        // The click on an entry comes after the menu closes: it goes away only then.
+        menu.Closed += (_, _) => BeginInvoke(() =>
+        {
+            foreach (ToolStripItem entry in menu.Items)
+                entry.Image?.Dispose();
+            menu.Dispose();
+        });
+        menu.Show(where);
+    }
+
+    private void PaintScope()
+    {
+        if (_scope.SelectedIndex < 0)
+            return;
+        var width = _scopes[_scope.SelectedIndex];
+        var items = _items.Where(i => i.Group.Kind == FeatureKind.Line && (width is null || i.Group.Width == width)).ToList();
+        if (items.Count == 0)
+            return;
+        PickColor(_paintScope.PointToScreen(new Point(0, _paintScope.Height)), items[0].Color, color =>
+        {
+            SetColor(items, color);
+            // The color of a thickness is remembered for the next maps, when it is one of the list.
+            if (width is { } w && MapColors.Choices.FirstOrDefault(c => c.Color == color).Name is { } name)
+            {
+                var saved = Config.LoadWidthColors();
+                saved[w] = name;
+                Config.TrySave(() => Config.SaveWidthColors(saved));
+            }
+        });
+    }
+
+    // ---- The map -------------------------------------------------------------------------------
 
     public override bool Accepts(string path) => HasExtension(path, ".kmz") || HasExtension(path, ".kml");
 
@@ -364,59 +505,43 @@ internal sealed class SimplifyPage : Page
 
         _path = path;
         _content = content;
-        _grouping = MapGrouping.Of(content);
-        _names = [.. _grouping.Groups.Select(g => g.SuggestedName)];
-        _shown = [.. _grouping.Groups.Select(_ => true)];
-        _shownByWidth = [.. _grouping.Groups.Select(g => g.Kind == FeatureKind.Line)];
-        var widths = content.Features.Select((f, i) => (Feature: f, Group: _grouping.GroupOf[i]))
-            .Where(x => x.Feature.Kind == FeatureKind.Line).ToLookup(x => x.Group, x => x.Feature.Width);
-        _groupWidths = [.. _grouping.Groups.Select((_, g) => widths[g].Distinct().Order().ToArray())];
-        FillWidths(content);
+        _items = Items(MapGroup.Of(content));
+        var widths = _items.Where(i => i.Group.Kind == FeatureKind.Line).Select(i => i.Group.Width).Distinct().Order().ToList();
+        _scopes = [null, .. widths.Select(w => (double?)w)];
+        _scope.Items.Clear();
+        _scope.Items.AddRange([.. _scopes.Select(w => w is null ? "Todos os cabos" : $"Cabos de espessura {w:0.##}")]);
+        _scope.SelectedIndex = 0;
+        _paintScope.Enabled = widths.Count > 0;
         _drop.SetFile(Path.GetFileName(path), Describe(content));
         _openOutput.Enabled = _showOutput.Enabled = false;
-        FillGroups();
-    }
-
-    /// <summary>Lists the groups that matter for the mode: only the lines when the map keeps only the cables.</summary>
-    private void FillGroups()
-    {
-        if (_grouping is null)
-            return;
-        _loading = true;
-        _groups.BeginUpdate();
-        _groups.Items.Clear();
-        for (var i = 0; i < _grouping.Groups.Count; i++)
-        {
-            var group = _grouping.Groups[i];
-            if (CablesOnly && group.Kind != FeatureKind.Line)
-                continue;
-            var origin = group.Folder.Length == 0 ? "(sem pasta)" : group.Folder;
-            if (group.ColorName.Length > 0)
-                origin += $" · {group.ColorName}";
-            if (_groupWidths[i].Length > 0)
-                origin += $" · espessura {string.Join(" e ", _groupWidths[i].Select(w => w.ToString("0.##")))}";
-            _groups.Items.Add(new ListViewItem([_names[i], KindName(group.Kind), group.Count.ToString("N0"), origin])
-                { Checked = Shown[i], Tag = i });
-        }
-        _groups.EndUpdate();
-        _loading = false;
+        FillGrid();
         Recompute();
     }
 
-    private static string KindName(FeatureKind kind) => kind switch
+    /// <summary>How the list starts: the cables shown, colored by thickness; points and areas there to be checked.</summary>
+    private static List<Item> Items(IReadOnlyList<MapGroup> groups)
     {
-        FeatureKind.Point => "Pontos",
-        FeatureKind.Line => "Linhas",
-        _ => "Áreas",
-    };
+        var widths = groups.Where(g => g.Kind == FeatureKind.Line).Select(g => g.Width).Distinct().Order().ToList();
+        var names = MapColors.ForWidths(widths, Config.LoadWidthColors());
+        var byWidth = widths.Select((w, i) => (w, MapColors.Choices.First(c => c.Name == names[i]).Color)).ToDictionary(x => x.w, x => x.Color);
+        var others = groups.Where(g => g.Kind != FeatureKind.Line).ToList();
+        var colors = MapColors.Assign([.. others.Select(g => g.ColorName)], byWidth.Values);
+        // A map with only points would start with nothing to make.
+        var noCables = widths.Count == 0;
+        return [.. groups.Select(g => new Item
+        {
+            Group = g, Name = g.SuggestedName,
+            Color = g.Kind == FeatureKind.Line ? byWidth[g.Width] : colors[others.IndexOf(g)],
+            Show = g.Kind == FeatureKind.Line || noCables,
+        })];
+    }
 
     private static string Describe(MapContent content)
     {
         var points = content.Features.Count(f => f.Kind == FeatureKind.Point);
         var lines = content.Features.Count(f => f.Kind == FeatureKind.Line);
         var areas = content.Features.Count(f => f.Kind == FeatureKind.Area);
-        var colors = content.Features.Where(f => f.Color is not null).Select(f => f.Color!.Value.ToArgb() & 0xFFFFFF).Distinct().Count();
-        return Count(points, lines, areas) + $", {colors} {(colors == 1 ? "cor" : "cores")}";
+        return Count(points, lines, areas);
     }
 
     private static string Count(int points, int lines, int areas)
@@ -430,70 +555,27 @@ internal sealed class SimplifyPage : Page
         return string.Join(", ", parts);
     }
 
-    /// <summary>Simplifies again with the current choices and shows the result in numbers and colors.</summary>
+    /// <summary>Makes the map again with the current choices and shows the result in numbers.</summary>
     private void Recompute()
     {
-        if (_loading || _content is null || _grouping is null || _width.SelectedIndex < 0)
+        if (_content is null)
             return;
-        var level = (SimplifyLevel)_level.SelectedIndex;
-        var width = Widths[_width.SelectedIndex];
-        GroupChoice[] choices = [.. _names.Select((name, i) => new GroupChoice(name, Shown[i]))];
-        _map = Mode switch
+        var choices = new FeatureChoice?[_content.Features.Count];
+        foreach (var item in _items)
         {
-            SimplifyMode.ByWidth => MapSimplifier.ByWidth(_content, _grouping, choices, _widthChoices, level, width),
-            SimplifyMode.CablesOnly => MapSimplifier.Cables(_content, _grouping, _shown, level, CableColor, width),
-            _ => MapSimplifier.Simplify(_content, _grouping, choices, level) with { LineWidth = width },
-        };
-        foreach (ListViewItem item in _widths.Items)
-        {
-            item.ImageKey = Swatch(item.Checked ? _widthChoices[item.Index].Color : null);
-            item.ForeColor = item.Checked ? _widths.ForeColor : Ui.Muted;
+            if (item.Cables.Count > 0)
+            {
+                foreach (var cable in item.Cables.Where(c => c.Show))
+                    choices[cable.Feature] = new FeatureChoice(cable.Name, cable.Color);
+            }
+            else if (item.Show)
+            {
+                foreach (var feature in item.Group.Features)
+                    choices[feature] = new FeatureChoice(item.Name, item.Color);
+            }
         }
-
-        // Each row shows the color its group gets on the new map.
-        foreach (ListViewItem item in _groups.Items)
-        {
-            item.ImageKey = Swatch(item.Checked && item.Tag is int group ? ColorOf(group, _map) : null);
-            item.ForeColor = item.Checked ? _groups.ForeColor : Ui.Muted;
-        }
+        _map = MapSimplifier.Draw(_content, choices, (SimplifyLevel)_level.SelectedIndex, Widths[_width.SelectedIndex]);
         ShowSummary();
-    }
-
-    /// <summary>The color a group shows in; null when it is not on the map or its cables have several.</summary>
-    private Color? ColorOf(int group, SimpleMap map)
-    {
-        if (CablesOnly)
-            return map.Layers.FirstOrDefault()?.Color;
-        if (Mode == SimplifyMode.ByWidth && _grouping!.Groups[group].Kind == FeatureKind.Line)
-        {
-            var colors = _widthChoices.Where(w => w.Show && _groupWidths[group].Contains(w.Width)).Select(w => w.Color).Distinct().ToList();
-            return colors.Count == 1 ? colors[0] : null;
-        }
-        // From the end: painted by thickness, the cables come first and could have been given the same name.
-        return map.Layers.LastOrDefault(l => string.Equals(l.Name, _names[group], StringComparison.CurrentCultureIgnoreCase))?.Color;
-    }
-
-    private string Swatch(Color? color)
-    {
-        var key = color is { } c ? c.ToArgb().ToString("x8") : "none";
-        if (_swatches.Images.ContainsKey(key))
-            return key;
-        var bitmap = new Bitmap(16, 16);
-        using (var g = Graphics.FromImage(bitmap))
-        {
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            if (color is { } fill)
-            {
-                using var brush = new SolidBrush(fill);
-                g.FillEllipse(brush, 1, 1, 13, 13);
-            }
-            else
-            {
-                g.DrawEllipse(Pens.Silver, 1, 1, 13, 13);
-            }
-        }
-        _swatches.Images.Add(key, bitmap);
-        return key;
     }
 
     private void ShowSummary()
@@ -504,28 +586,16 @@ internal sealed class SimplifyPage : Page
             _generate.Enabled = false;
             return;
         }
-        var skipped = _content.Skipped > 0
-            ? $"\n{_content.Skipped} item(ns) que não são pontos, linhas ou áreas (fotos, imagens, links) ficam de fora."
-            : string.Empty;
-        string after;
-        if (_map.Layers.Count == 0)
-            after = CablesOnly && _content.Features.All(f => f.Kind != FeatureKind.Line)
-                ? "Este mapa não tem nenhuma linha (cabo). Escolha \"Tudo\" para manter os pontos."
-                : "Nada marcado: marque pelo menos um item da lista.";
-        else if (CablesOnly)
-            after = $"Antes: {Describe(_content)}.\nDepois: {(_map.Lines == 1 ? "1 cabo" : $"{_map.Lines:N0} cabos")} " +
-                    $"(os pedaços que se encontram viram um só), em {_color.Text.ToLowerInvariant()}.";
-        else
-            after = $"Antes: {Describe(_content)}.\nDepois: {Count(_map.Points, _map.Lines, _map.Areas)}, " +
-                    $"{Colors(_map)}.";
-        _summary.Text = after + skipped;
+        _summary.Text = _map.Layers.Count == 0
+            ? "Nada marcado: marque pelo menos um item da lista."
+            : $"No mapa novo: {Summary(_map)}. Os pedaços de cabo que se encontram viram um só.";
         _generate.Enabled = !_busy && _map.Layers.Count > 0;
     }
 
-    private static string Colors(SimpleMap map)
+    private static string Summary(SimpleMap map)
     {
         var colors = map.Layers.Select(layer => layer.Color).Distinct().Count();
-        return colors == 1 ? "1 cor" : $"{colors} cores";
+        return $"{Count(map.Points, map.Lines, map.Areas)}, em {(colors == 1 ? "1 cor" : $"{colors} cores")}";
     }
 
     private void SetBusy(bool busy, string text = "Gerando...")
@@ -540,18 +610,16 @@ internal sealed class SimplifyPage : Page
 
     private async void Generate()
     {
+        // A name still being typed counts.
+        _grid.EndEdit();
+        Recompute();
         if (_busy || _map is not { Layers.Count: > 0 } map || _path is null)
             return;
         using var dialog = new SaveFileDialog
         {
             Title = "Salvar KMZ de Beta",
             InitialDirectory = Path.GetDirectoryName(_path),
-            FileName = Path.GetFileNameWithoutExtension(_path) + Mode switch
-            {
-                SimplifyMode.ByWidth => " - beta.kmz",
-                SimplifyMode.CablesOnly => " - cabos.kmz",
-                _ => " - simples.kmz",
-            },
+            FileName = Path.GetFileNameWithoutExtension(_path) + " - beta.kmz",
             DefaultExt = "kmz",
             Filter = "Google Earth (*.kmz)|*.kmz",
         };
@@ -564,10 +632,10 @@ internal sealed class SimplifyPage : Page
             return;
         }
         var legend = _legend.Checked;
-        var simple = map with { Title = Path.GetFileNameWithoutExtension(output) };
-        var done = CablesOnly
-            ? (simple.Lines == 1 ? "1 cabo" : $"{simple.Lines:N0} cabos") + $" em {_color.Text.ToLowerInvariant()}."
-            : $"{Count(simple.Points, simple.Lines, simple.Areas)} em {Colors(simple)}.";
+        var simple = map with
+        {
+            Title = Path.GetFileNameWithoutExtension(output), LegendTitle = _legendTitle.Text.Trim(), LegendText = _legendText.Text.Trim(),
+        };
 
         SetBusy(true);
         _openOutput.Enabled = _showOutput.Enabled = false;
@@ -578,7 +646,7 @@ internal sealed class SimplifyPage : Page
             _openOutput.Enabled = _showOutput.Enabled = true;
             SetBusy(false);
             var answer = Dialogs.Choose(this, TaskDialogIcon.ShieldSuccessGreenBar, "KMZ de Beta gerado",
-                $"{done}\n\n{output}", "Abrir", "Mostrar na pasta", "Fechar");
+                $"{Summary(simple)}.\n\n{output}", "Abrir", "Mostrar na pasta", "Fechar");
             if (answer == 0)
                 OpenOutput();
             else if (answer == 1)
@@ -586,12 +654,12 @@ internal sealed class SimplifyPage : Page
         }
         catch (AppException e)
         {
-            Trace.TraceWarning("Falha ao gerar o mapa simples: {0}", e.InnerException ?? e);
+            Trace.TraceWarning("Falha ao gerar o KMZ de Beta: {0}", e.InnerException ?? e);
             Dialogs.Warn(this, "Não foi possível gerar o mapa", e.Message);
         }
         catch (Exception e)
         {
-            Trace.TraceError("Falha ao gerar o mapa simples: {0}", e);
+            Trace.TraceError("Falha ao gerar o KMZ de Beta: {0}", e);
             Dialogs.Error(this, "Ocorreu um erro inesperado ao gerar o mapa", "Se continuar acontecendo, avise quem mantém o programa.", e.ToString());
         }
         finally
@@ -606,12 +674,5 @@ internal sealed class SimplifyPage : Page
             Dialogs.Warn(this, "Não foi possível abrir o KMZ",
                 "Nenhum programa está associado a arquivos .kmz. Instale o Google Earth, ou importe o arquivo no " +
                 "Google Maps (Meus mapas > Importar).", error);
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing)
-            _swatches.Dispose();
-        base.Dispose(disposing);
     }
 }
