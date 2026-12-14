@@ -190,128 +190,59 @@ public class MapSimplifierTests
 
     private static MapContent Content(params MapFeature[] features) => new("Mapa", features, 0);
 
+    private static Color Named(string name) => MapColors.Choices.First(c => c.Name == name).Color;
+
     [Fact]
-    public void Groups_by_folder_and_color_with_plain_names()
+    public void Groups_cables_by_folder_and_width_and_points_by_folder_name_and_color()
     {
-        var red = Color.FromArgb(255, 200, 0, 0);
-        var blue = Color.FromArgb(255, 0, 0, 200);
         var content = Content(
-            new MapFeature("CB-1", "Rede / CABOS_AS", FeatureKind.Line, [P(0, 0), P(0.001, 0)], red),
-            new MapFeature("CB-2", "Rede / CABOS_AS", FeatureKind.Line, [P(0, 0.01), P(0.001, 0.01)], blue),
-            new MapFeature("CB-3", "Rede / CABOS_AS", FeatureKind.Line, [P(0, 0.02), P(0.001, 0.02)], red),
-            new MapFeature("X", "", FeatureKind.Point, [P(0, 0)], blue));
+            new MapFeature("CTO 1", "Rota 1 / CTO", FeatureKind.Point, [P(0, 0)], Color.Red),
+            new MapFeature("a", "Rota 1 / CABOS_AS", FeatureKind.Line, [P(0, 0), P(0.001, 0)], Color.Red, 2),
+            new MapFeature("b", "Rota 1 / CABOS_AS", FeatureKind.Line, [P(0, 1), P(0.001, 1)], Color.Blue, 2),
+            new MapFeature("c", "Rota 2 / CABOS_AS", FeatureKind.Line, [P(0, 2), P(0.001, 2)], Color.Red, 4),
+            new MapFeature("d", "ARRUAMENTO", FeatureKind.Line, [P(0, 3), P(0.001, 3)], Color.Red, 2),
+            new MapFeature("CTO 2", "Rota 2 / CTO", FeatureKind.Point, [P(1, 0)], Color.Red));
 
-        var grouping = MapGrouping.Of(content);
+        var groups = MapGroup.Of(content);
 
-        Assert.Equal(["Cabos as (vermelho)", "Cabos as (azul)", "Pontos azuis"], grouping.Groups.Select(g => g.SuggestedName));
-        Assert.Equal([0, 1, 0, 2], grouping.GroupOf);
-        Assert.Equal(2, grouping.Groups[0].Count);
+        Assert.Equal(["Cabos as (espessura 2)", "Cabos as (espessura 4)", "Arruamento", "Cto"], groups.Select(g => g.SuggestedName));
+        Assert.Equal([1, 2], groups[0].Features);
+        Assert.Equal([0, 5], groups[3].Features);
     }
 
     [Fact]
-    public void Groups_with_the_same_name_become_one_layer_and_hidden_ones_go_away()
+    public void Draws_one_layer_per_name_and_color_and_leaves_out_the_rest()
     {
         var content = Content(
-            new MapFeature("a", "A", FeatureKind.Point, [P(0, 0)], Color.Red),
-            new MapFeature("b", "B", FeatureKind.Point, [P(1, 1)], Color.Blue),
-            new MapFeature("c", "C", FeatureKind.Point, [P(2, 2)], Color.Green));
-        var grouping = MapGrouping.Of(content);
+            new MapFeature("CTO", "", FeatureKind.Point, [P(0, 0)], Color.Green),
+            new MapFeature("a", "Cabos", FeatureKind.Line, [P(0, 0), P(10 * Meter, 0)], Color.Green, 2),
+            new MapFeature("b", "Outra", FeatureKind.Line, [P(10 * Meter, 0), P(20 * Meter, 0)], Color.Green, 4),
+            new MapFeature("c", "Cabos", FeatureKind.Line, [P(1, 0), P(1.001, 0)], Color.Green, 2),
+            new MapFeature("d", "Cabos", FeatureKind.Line, [P(2, 0), P(2.001, 0)], Color.Green, 2));
+        FeatureChoice red = new("Tronco", Named("vermelho")), blue = new("Tronco", Named("azul"));
 
-        var map = MapSimplifier.Simplify(content, grouping,
-            [new GroupChoice("Postes", true), new GroupChoice("postes", true), new GroupChoice("C", false)], SimplifyLevel.Medium);
+        var map = MapSimplifier.Draw(content, [new("Caixas", Named("verde")), red, red with { Name = "tronco " }, blue, null], SimplifyLevel.Little, 10);
 
-        var layer = Assert.Single(map.Layers);
-        Assert.Equal("Postes", layer.Name);
-        Assert.Equal(2, layer.Points.Count);
-        // It keeps the color of its first group, in the strong version.
-        Assert.Equal("vermelho", MapColors.NameOf(layer.Color));
-    }
-
-    [Fact]
-    public void Cables_only_keeps_every_line_in_one_color_and_drops_the_points()
-    {
-        var content = Content(
-            new MapFeature("FO-12 001", "Rota 01 / Cabos", FeatureKind.Line, [P(0, 0), P(10 * Meter, 0)], Color.Red),
-            new MapFeature("FO-12 002", "Rota 02 / Cabos", FeatureKind.Line, [P(10 * Meter, 0), P(20 * Meter, 0)], Color.Blue),
-            new MapFeature("Outro", "LAV", FeatureKind.Line, [P(1, 1), P(1.001, 1)], Color.Yellow),
-            new MapFeature("CTO 1", "Rota 02 / CTO", FeatureKind.Point, [P(0, 0)], Color.Green),
-            new MapFeature("Área", "", FeatureKind.Area, [P(0, 0), P(0, 0.001), P(0.001, 0)], Color.Green));
-        var grouping = MapGrouping.Of(content);
-        var green = Color.FromArgb(0x43, 0xA0, 0x47);
-        var show = grouping.Groups.Select(g => g.Folder != "LAV").ToList();
-
-        var map = MapSimplifier.Cables(content, grouping, show, SimplifyLevel.Little, green, 10);
-
-        var layer = Assert.Single(map.Layers);
-        Assert.Equal("Cabos", layer.Name);
-        Assert.Equal(green, layer.Color);
-        Assert.Empty(layer.Points);
-        Assert.Empty(layer.Areas);
-        // The two pieces of different colors meet: one cable; the unchecked one is left out.
-        Assert.Single(layer.Lines);
-        Assert.Equal(10, map.LineWidth);
-
-        var document = SimpleKmzWriter.Document(map, legend: true);
-        XNamespace kml = "http://www.opengis.net/kml/2.2";
-        Assert.Empty(document.Descendants(kml + "Point"));
+        Assert.Equal(["Tronco", "Tronco", "Caixas"], map.Layers.Select(l => l.Name));
+        Assert.Equal([Named("vermelho"), Named("azul"), Named("verde")], map.Layers.Select(l => l.Color));
+        // The two red pieces meet: one cable.
+        Assert.Equal([1, 1, 0], map.Layers.Select(l => l.Lines.Count));
 
         // Each cable is drawn twice: first a wider dark edge, then the color on top of it.
-        Assert.True(map.Outline);
+        XNamespace kml = "http://www.opengis.net/kml/2.2";
+        var document = SimpleKmzWriter.Document(map, legend: true);
         var styles = document.Descendants(kml + "Style").ToDictionary(s => "#" + s.Attribute("id")!.Value);
         var urls = document.Descendants(kml + "Placemark").Select(p => p.Element(kml + "styleUrl")!.Value).ToList();
-        Assert.Equal(2, urls.Count);
+        Assert.Equal(5, urls.Count);
         Assert.Equal("15", styles[urls[0]].Descendants(kml + "width").Single().Value);
         Assert.Equal("10", styles[urls[1]].Descendants(kml + "width").Single().Value);
-        Assert.Equal(SimpleKmzWriter.KmlColor(green, 0xFF), styles[urls[1]].Descendants(kml + "color").First().Value);
-    }
-
-    [Fact]
-    public void Paints_the_cables_by_their_original_width_and_keeps_only_what_is_checked()
-    {
-        var content = Content(
-            new MapFeature("a", "Cabos", FeatureKind.Line, [P(0, 0), P(10 * Meter, 0)], Color.Green, 2),
-            new MapFeature("b", "Cabos", FeatureKind.Line, [P(10 * Meter, 0), P(20 * Meter, 0)], Color.Green, 4),
-            new MapFeature("c", "Cabos", FeatureKind.Line, [P(1, 0), P(1.001, 0)], Color.Green, 7),
-            new MapFeature("d", "Ruas", FeatureKind.Line, [P(2, 0), P(2.001, 0)], Color.Green, 2),
-            new MapFeature("CTO 1", "CTO", FeatureKind.Point, [P(0, 0)], Color.Red),
-            new MapFeature("P 1", "Postes", FeatureKind.Point, [P(0, 0)], Color.Red));
-        var grouping = MapGrouping.Of(content);
-        var names = MapColors.ForWidths([2, 4, 7], new Dictionary<double, string>());
-        Assert.Equal(["vermelho", "azul", "verde"], names);
-        Color Named(string name) => MapColors.Choices.First(c => c.Name == name).Color;
-
-        var map = MapSimplifier.ByWidth(content, grouping,
-            [.. grouping.Groups.Select(g => new GroupChoice(g.SuggestedName, g.Folder is "Cabos" or "CTO"))],
-            [new WidthChoice(2, "Dois", Named("vermelho"), true), new WidthChoice(4, "Quatro", Named("azul"), true), new WidthChoice(7, "Sete", Named("verde"), false)],
-            SimplifyLevel.Little, 6);
-
-        Assert.Equal(["Dois", "Quatro", "Cto"], map.Layers.Select(l => l.Name));
-        Assert.Equal(Named("vermelho"), map.Layers[0].Color);
-        Assert.Equal(Named("azul"), map.Layers[1].Color);
-        // Pieces that meet but have different widths stay apart, and the unchecked folder is out.
-        Assert.Single(map.Layers[0].Lines);
-        Assert.Single(map.Layers[1].Lines);
-        Assert.Single(map.Layers[2].Points);
-        // Red means width 2 here: the points, red before, get another color.
-        Assert.NotEqual(Named("vermelho"), map.Layers[2].Color);
+        Assert.Equal(SimpleKmzWriter.KmlColor(Named("vermelho"), 0xFF), styles[urls[1]].Descendants(kml + "color").First().Value);
     }
 
     [Fact]
     public void A_color_saved_for_a_width_wins_over_the_standard_one()
     {
         Assert.Equal(["roxo", "azul"], MapColors.ForWidths([2, 4], new Dictionary<double, string> { [2] = "roxo", [4] = "inexistente" }));
-    }
-
-    [Fact]
-    public void With_too_many_folders_the_ones_of_the_same_name_become_one_group()
-    {
-        var content = Content([.. Enumerable.Range(1, 20).SelectMany(i => new[]
-        {
-            new MapFeature("c", $"Rota {i} / CTO", FeatureKind.Point, [P(0, i)], Color.Red),
-            new MapFeature("p", $"Rota {i} / Postes", FeatureKind.Point, [P(1, i)], Color.Red),
-        })]);
-
-        Assert.Equal(["Cto", "Postes"], MapGrouping.Of(content).Groups.Select(g => g.SuggestedName));
     }
 
     [Fact]
@@ -342,7 +273,7 @@ public class MapSimplifierTests
     [InlineData("  CTO  ", "Cto")]
     public void Tidies_folder_names(string folder, string expected)
     {
-        Assert.Equal(expected, MapGrouping.Tidy(folder));
+        Assert.Equal(expected, MapGroup.Tidy(folder));
     }
 }
 
@@ -381,6 +312,26 @@ public class SimpleKmzWriterTests
         var again = KmlReader.Read(buffer.ToArray(), "x", "x.kmz");
         Assert.Equal(3, again.Features.Count);
         Assert.Equal(1, again.Skipped); // the legend
+    }
+
+    [Fact]
+    public void The_legend_takes_the_texts_of_the_user_and_skips_the_layers_without_a_name()
+    {
+        var cable = new SimpleLayer("Cabo", Color.Red, [], [[new GeoPoint(-23, -46), new GeoPoint(-23.01, -46.01)]], []);
+        var map = new SimpleMap("Beta", [cable]);
+        int Height(SimpleMap m)
+        {
+            using var legend = SimpleKmzWriter.Legend(m);
+            return legend.Height;
+        }
+
+        Assert.Equal(Height(map), Height(map with { Layers = [cable, cable with { Name = "" }] }));
+        Assert.True(Height(map with { LegendTitle = "" }) < Height(map));
+        Assert.True(Height(map with { LegendText = "Obra 12\nFeito em 2026" }) > Height(map));
+        Assert.True(Height(map with { Layers = [cable with { Name = string.Join(' ', Enumerable.Repeat("comprido", 30)) }] }) > Height(map));
+
+        var empty = map with { Layers = [cable with { Name = "" }], LegendTitle = "" };
+        Assert.Empty(SimpleKmzWriter.Document(empty, legend: true).Descendants(Kml + "ScreenOverlay"));
     }
 
     [Fact]

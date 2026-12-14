@@ -1,23 +1,64 @@
 namespace ListaMateriais.Kmz;
 
-/// <summary>What the simple map keeps: cables painted by thickness, cables in one color, or every group.</summary>
-internal enum SimplifyMode { ByWidth, CablesOnly, Everything }
-
 /// <summary>How much of the detail goes away.</summary>
 internal enum SimplifyLevel { Little, Medium, Lots }
 
 /// <summary>
-/// The features of the original map that look alike: same kind, same folder, same color. Each group
-/// becomes one entry of the legend of the simple map (or joins another one with the same name).
+/// Drawings of the original map the user decides on together: the cables of one folder and one thickness,
+/// or the points or areas of one folder name and color.
 /// </summary>
-/// <param name="ColorName">Plain name of the original color ("vermelho"), empty when the map gave none.</param>
-internal sealed record MapGroup(FeatureKind Kind, string Folder, string ColorName, Color? Color, int Count, string SuggestedName);
+/// <param name="Width">Thickness of the cables on the original map; 0 for points and areas.</param>
+/// <param name="ColorName">Plain name of the original color of points and areas ("vermelho"); empty for cables.</param>
+/// <param name="Features">Positions in <see cref="MapContent.Features"/>.</param>
+internal sealed record MapGroup(FeatureKind Kind, string Folder, double Width, string ColorName, IReadOnlyList<int> Features, string SuggestedName)
+{
+    /// <summary>The groups of a map, the cables first.</summary>
+    public static List<MapGroup> Of(MapContent content)
+    {
+        var groups = content.Features.Select((feature, index) => (Feature: feature, Index: index))
+            .GroupBy(x => x.Feature.Kind == FeatureKind.Line
+                    ? (x.Feature.Kind, x.Feature.Folder, x.Feature.Width, Color: string.Empty)
+                    : (x.Feature.Kind, Folder: x.Feature.Folder.Split(" / ")[^1], Width: 0, Color: MapColors.NameOf(x.Feature.Color)),
+                x => x.Index)
+            .Select(g => new MapGroup(g.Key.Kind, g.Key.Folder, g.Key.Width, g.Key.Color, [.. g], string.Empty))
+            .OrderBy(g => g.Kind == FeatureKind.Line ? 0 : 1)
+            .ToList();
+        // A name used by more than one thickness (or color) needs it to tell them apart.
+        string Plain(MapGroup g) => Suggest(g.Kind, g.Folder, g.ColorName, withColor: false);
+        var widths = groups.Where(g => g.Kind == FeatureKind.Line).ToLookup(Plain, g => g.Width);
+        return [.. groups.Select(g => g with
+        {
+            SuggestedName = g.Kind != FeatureKind.Line
+                ? Suggest(g.Kind, g.Folder, g.ColorName, groups.Count(o => o.Kind == g.Kind && o.Folder == g.Folder) > 1)
+                : widths[Plain(g)].Distinct().Count() > 1 ? $"{Plain(g)} (espessura {g.Width:0.##})" : Plain(g),
+        })];
+    }
 
-/// <summary>What the user decided for a group: the name it gets on the simple map, and whether it shows at all.</summary>
-internal sealed record GroupChoice(string Name, bool Show);
+    /// <summary>A name a child can read: the folder, tidied up, or "Linhas vermelhas" when there is no folder.</summary>
+    internal static string Suggest(FeatureKind kind, string folder, string colorName, bool withColor)
+    {
+        var last = folder.Split(" / ").LastOrDefault(part => part.Length > 0);
+        if (last is not null && Tidy(last) is { Length: > 0 } name)
+            return withColor && colorName.Length > 0 ? $"{name} ({colorName})" : name;
+        var noun = kind switch { FeatureKind.Point => "Pontos", FeatureKind.Line => "Cabos", _ => "Áreas" };
+        return colorName.Length == 0 ? noun : $"{noun} {MapColors.Plural(colorName, feminine: kind != FeatureKind.Point)}";
+    }
 
-/// <summary>What the user decided for the cables of one thickness of the original map.</summary>
-internal sealed record WidthChoice(double Width, string Name, Color Color, bool Show);
+    /// <summary>Underscores to spaces, file extensions off, and SHOUTING turned into a normal sentence.</summary>
+    internal static string Tidy(string text)
+    {
+        var name = text.Trim();
+        if (name.EndsWith(".kml", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".kmz", StringComparison.OrdinalIgnoreCase))
+            name = name[..^4];
+        name = string.Join(' ', name.Replace('_', ' ').Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        if (name.Any(char.IsLetter) && !name.Any(char.IsLower))
+            name = char.ToUpperInvariant(name[0]) + name[1..].ToLowerInvariant();
+        return name;
+    }
+}
+
+/// <summary>What the user decided for one drawing: the name it has in the legend, empty to stay out of it, and its color.</summary>
+internal sealed record FeatureChoice(string Name, Color Color);
 
 /// <summary>A point of the simple map; <paramref name="Count"/> original points were joined into it.</summary>
 internal sealed record SimplePlace(GeoPoint Point, int Count);
@@ -36,79 +77,15 @@ internal sealed record SimpleLayer(string Name, Color Color, IReadOnlyList<Simpl
 /// <param name="Outline">Draws a dark edge around each line, so a light color stands out on light ground too.</param>
 internal sealed record SimpleMap(string Title, IReadOnlyList<SimpleLayer> Layers, double LineWidth = 6, bool Outline = false)
 {
+    /// <summary>What is written above the entries of the legend; empty for nothing.</summary>
+    public string LegendTitle { get; init; } = "Legenda";
+
+    /// <summary>Anything the user wants written below the entries of the legend.</summary>
+    public string LegendText { get; init; } = string.Empty;
+
     public int Points => Layers.Sum(layer => layer.Points.Count);
     public int Lines => Layers.Sum(layer => layer.Lines.Count);
     public int Areas => Layers.Sum(layer => layer.Areas.Count);
-}
-
-/// <summary>The groups of a map and which group each feature belongs to.</summary>
-internal sealed record MapGrouping(IReadOnlyList<MapGroup> Groups, IReadOnlyList<int> GroupOf)
-{
-    /// <summary>
-    /// Above this many groups, folders of the same name become one ("Rota 01 / CTO" and "Rota 02 / CTO");
-    /// if there are still too many, the folders are ignored: one group per kind and color.
-    /// </summary>
-    private const int MaxGroups = 24;
-
-    public static MapGrouping Of(MapContent content)
-    {
-        var grouping = Of(content.Features, folder => folder);
-        if (grouping.Groups.Count > MaxGroups)
-            grouping = Of(content.Features, folder => folder.Split(" / ")[^1]);
-        return grouping.Groups.Count > MaxGroups ? Of(content.Features, _ => string.Empty) : grouping;
-    }
-
-    private static MapGrouping Of(IReadOnlyList<MapFeature> features, Func<string, string> folderOf)
-    {
-        var keys = new Dictionary<(FeatureKind, string, string), int>();
-        var members = new List<List<MapFeature>>();
-        var groupOf = new int[features.Count];
-        for (var i = 0; i < features.Count; i++)
-        {
-            var feature = features[i];
-            var key = (feature.Kind, folderOf(feature.Folder), MapColors.NameOf(feature.Color));
-            if (!keys.TryGetValue(key, out var index))
-            {
-                keys[key] = index = members.Count;
-                members.Add([]);
-            }
-            members[index].Add(feature);
-            groupOf[i] = index;
-        }
-
-        var groups = keys.OrderBy(entry => entry.Value).Select(entry =>
-        {
-            var (kind, folder, colorName) = entry.Key;
-            var list = members[entry.Value];
-            var color = list.Select(f => f.Color).FirstOrDefault(c => c is not null);
-            // A folder with more than one color of the same kind needs the color to tell its groups apart.
-            var shared = keys.Keys.Count(other => other.Item1 == kind && other.Item2 == folder) > 1;
-            return new MapGroup(kind, folder, colorName, color, list.Count, Suggest(kind, folder, colorName, shared));
-        }).ToList();
-        return new MapGrouping(groups, groupOf);
-    }
-
-    /// <summary>A name a child can read: the folder, tidied up, or "Linhas vermelhas" when there is no folder.</summary>
-    internal static string Suggest(FeatureKind kind, string folder, string colorName, bool withColor)
-    {
-        var last = folder.Split(" / ").LastOrDefault(part => part.Length > 0);
-        if (last is not null && Tidy(last) is { Length: > 0 } name)
-            return withColor && colorName.Length > 0 ? $"{name} ({colorName})" : name;
-        var noun = kind switch { FeatureKind.Point => "Pontos", FeatureKind.Line => "Linhas", _ => "Áreas" };
-        return colorName.Length == 0 ? noun : $"{noun} {MapColors.Plural(colorName, feminine: kind != FeatureKind.Point)}";
-    }
-
-    /// <summary>Underscores to spaces, file extensions off, and SHOUTING turned into a normal sentence.</summary>
-    internal static string Tidy(string text)
-    {
-        var name = text.Trim();
-        if (name.EndsWith(".kml", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".kmz", StringComparison.OrdinalIgnoreCase))
-            name = name[..^4];
-        name = string.Join(' ', name.Replace('_', ' ').Split(' ', StringSplitOptions.RemoveEmptyEntries));
-        if (name.Any(char.IsLetter) && !name.Any(char.IsLower))
-            name = char.ToUpperInvariant(name[0]) + name[1..].ToLowerInvariant();
-        return name;
-    }
 }
 
 /// <summary>Turns a busy technical map into a few big, plainly named drawings in a few strong colors.</summary>
@@ -129,74 +106,29 @@ internal static class MapSimplifier
     /// <summary>Two line ends closer than this, in meters, are the same spot.</summary>
     private const double Snap = 1.5;
 
-    /// <param name="reserved">Colors already in use on the map, not to be given to a layer while others are free.</param>
-    public static SimpleMap Simplify(MapContent content, MapGrouping grouping, IReadOnlyList<GroupChoice> choices, SimplifyLevel level,
-        IReadOnlyCollection<Color>? reserved = null)
+    /// <summary>
+    /// Draws what the user left on the map. Drawings given the same name and color become one layer, one
+    /// entry of the legend; the cables come first.
+    /// </summary>
+    /// <param name="choices">One per feature of the map; null leaves it out.</param>
+    public static SimpleMap Draw(MapContent content, IReadOnlyList<FeatureChoice?> choices, SimplifyLevel level, double lineWidth)
     {
         var settings = For(level);
-        // Groups given the same name become one layer; the order is that of the first group of each name.
-        var layers = new List<(string Name, List<int> Groups)>();
-        for (var g = 0; g < grouping.Groups.Count; g++)
-        {
-            var choice = choices[g];
-            if (!choice.Show)
-                continue;
-            var name = string.IsNullOrWhiteSpace(choice.Name) ? grouping.Groups[g].SuggestedName : choice.Name.Trim();
-            var layer = layers.FindIndex(l => string.Equals(l.Name, name, StringComparison.CurrentCultureIgnoreCase));
-            if (layer < 0)
-                layers.Add((name, [g]));
-            else
-                layers[layer].Groups.Add(g);
-        }
-
-        var colors = MapColors.Assign(layers.Select(layer => PreferredColor(grouping, layer.Groups)).ToList(), reserved);
-        var result = new List<SimpleLayer>();
-        for (var l = 0; l < layers.Count; l++)
-        {
-            var inLayer = new HashSet<int>(layers[l].Groups);
-            var features = content.Features.Where((_, i) => inLayer.Contains(grouping.GroupOf[i])).ToList();
-            var points = Cluster([.. features.Where(f => f.Kind == FeatureKind.Point).Select(f => f.Points[0])],
-                Math.Max(settings.Cluster, Snap));
-            var lines = Lines(features.Where(f => f.Kind == FeatureKind.Line), settings);
-            var areas = features.Where(f => f.Kind == FeatureKind.Area)
-                .Select(f => Reduce(f.Points, settings.Tolerance))
-                .Where(ring => ring.Count >= 3)
-                .ToList();
-            if (points.Count + lines.Count + areas.Count > 0)
-                result.Add(new SimpleLayer(layers[l].Name, colors[l], points, lines, areas));
-        }
-        return new SimpleMap(content.Title, result);
-    }
-
-    /// <summary>
-    /// Only the cables: every line of the groups left checked, in one layer of one color. Points (boxes,
-    /// CTOs, poles) and areas are left out.
-    /// </summary>
-    public static SimpleMap Cables(MapContent content, MapGrouping grouping, IReadOnlyList<bool> show, SimplifyLevel level,
-        Color color, double lineWidth, string name = "Cabos")
-    {
-        var lines = Lines(content.Features.Where((f, i) => f.Kind == FeatureKind.Line && show[grouping.GroupOf[i]]), For(level));
-        return new SimpleMap(content.Title, lines.Count == 0 ? [] : [new SimpleLayer(name, color, [], lines, [])], lineWidth, Outline: true);
-    }
-
-    /// <summary>
-    /// The cables painted by the thickness they had on the original map, one layer per thickness, plus the
-    /// points and areas of the groups left checked. A line shows when both its group and its thickness do.
-    /// </summary>
-    public static SimpleMap ByWidth(MapContent content, MapGrouping grouping, IReadOnlyList<GroupChoice> choices,
-        IReadOnlyList<WidthChoice> widths, SimplifyLevel level, double lineWidth)
-    {
-        var settings = For(level);
-        var shown = content.Features.Where((f, i) => f.Kind == FeatureKind.Line && choices[grouping.GroupOf[i]].Show)
-            .ToLookup(f => f.Width);
-        var layers = widths.Where(w => w.Show)
-            .Select(w => new SimpleLayer(w.Name, w.Color, [], Lines(shown[w.Width], settings), []))
-            .Where(layer => layer.Lines.Count > 0)
+        var layers = content.Features.Select((feature, i) => (Feature: feature, Choice: choices[i]))
+            .Where(x => x.Choice is not null)
+            .OrderBy(x => x.Feature.Kind == FeatureKind.Line ? 0 : 1)
+            .GroupBy(x => (Name: x.Choice!.Name.Trim().ToUpperInvariant(), Color: x.Choice.Color.ToArgb()))
+            .Select(same =>
+            {
+                var features = same.Select(x => x.Feature).ToLookup(f => f.Kind);
+                return new SimpleLayer(same.First().Choice!.Name.Trim(), same.First().Choice!.Color,
+                    Cluster([.. features[FeatureKind.Point].Select(f => f.Points[0])], Math.Max(settings.Cluster, Snap)),
+                    Lines(features[FeatureKind.Line], settings),
+                    [.. features[FeatureKind.Area].Select(f => Reduce(f.Points, settings.Tolerance)).Where(ring => ring.Count >= 3)]);
+            })
+            .Where(layer => layer.Points.Count + layer.Lines.Count + layer.Areas.Count > 0)
             .ToList();
-        var others = Simplify(content, grouping,
-            [.. choices.Select((c, g) => c with { Show = c.Show && grouping.Groups[g].Kind != FeatureKind.Line })],
-            level, [.. layers.Select(layer => layer.Color)]);
-        return new SimpleMap(content.Title, [.. layers, .. others.Layers], lineWidth, Outline: true);
+        return new SimpleMap(content.Title, layers, lineWidth, Outline: true);
     }
 
     /// <summary>The lines with their pieces joined, straightened, and without the very short ones.</summary>
@@ -205,11 +137,6 @@ internal static class MapSimplifier
             .Select(line => Reduce(line, settings.Tolerance))
             .Where(line => line.Count >= 2 && Length(line) >= settings.MinLength)
             .ToList<IReadOnlyList<GeoPoint>>();
-
-    /// <summary>The color name of the biggest group of the layer that had one.</summary>
-    private static string PreferredColor(MapGrouping grouping, List<int> groups) =>
-        groups.Select(g => grouping.Groups[g]).Where(g => g.ColorName.Length > 0)
-            .OrderByDescending(g => g.Count).Select(g => g.ColorName).FirstOrDefault() ?? string.Empty;
 
     // ---- Points --------------------------------------------------------------------------------
 
@@ -468,6 +395,9 @@ internal static class MapColors
         ("branco", Color.White),
         .. Palette,
     ];
+
+    /// <summary>The name a color of <see cref="Choices"/> has there.</summary>
+    public static string ChoiceName(Color color) => Choices.FirstOrDefault(c => c.Color == color).Name ?? NameOf(color);
 
     /// <summary>
     /// The color name each cable thickness starts with: the one saved for it, else red for 2 and blue

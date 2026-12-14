@@ -211,7 +211,7 @@ internal static partial class StreetAligner
             foreach (var center in near is { } given ? [given] : cities ?? [])
             {
                 progress?.Report("Procurando as ruas na cidade do desenho...");
-                fit = await AroundAsync(labels, center, cancel).ConfigureAwait(false);
+                fit = await AroundAsync(labels, center, geocoder, progress, cancel).ConfigureAwait(false);
                 if (fit is not null)
                     break;
             }
@@ -289,7 +289,8 @@ internal static partial class StreetAligner
     }
 
     /// <summary>The shift that puts the drawing on its streets around a place, however far it is drawn from there.</summary>
-    private static async Task<StreetFit?> AroundAsync(IReadOnlyList<StreetLabel> labels, (double Lat, double Lon) center, CancellationToken cancel)
+    private static async Task<StreetFit?> AroundAsync(IReadOnlyList<StreetLabel> labels, (double Lat, double Lon) center,
+        NominatimGeocoder geocoder, IProgress<string>? progress, CancellationToken cancel)
     {
         // Only the streets with a word of the names, in the whole town and around it: a large one has too many to get all.
         const double half = 0.2;
@@ -301,6 +302,12 @@ internal static partial class StreetAligner
             $"[out:json][timeout:60];way[\"highway\"][\"name\"~\"{string.Join('|', words)}\",i]({center.Lat - half:0.####},{center.Lon - half:0.####},{center.Lat + half:0.####},{center.Lon + half:0.####});out geom;"),
             cancel).ConfigureAwait(false);
         var streets = new Dictionary<string, List<List<(double Lat, double Lon)>>>();
+        if (roads.Count == 0)
+        {
+            // No Overpass server answered: each street by its name in that town, as the map search finds it.
+            await NamedStreetsAsync(labels, streets, geocoder, center.Lat, center.Lon, progress, cancel).ConfigureAwait(false);
+            return Solve(labels, streets, double.MaxValue);
+        }
         foreach (var name in names)
         {
             var found = roads.Where(r => SameStreet(name, r.Name)).Select(r => r.Line).ToList();
@@ -366,8 +373,15 @@ internal static partial class StreetAligner
     private static async Task<StreetFit?> ByNamesAsync(IReadOnlyList<StreetLabel> labels, Dictionary<string, List<List<(double Lat, double Lon)>>> streets,
         NominatimGeocoder geocoder, IProgress<string>? progress, CancellationToken cancel)
     {
-        var centerLat = Median(labels.Select(l => l.Latitude));
-        var centerLon = Median(labels.Select(l => l.Longitude));
+        await NamedStreetsAsync(labels, streets, geocoder, Median(labels.Select(l => l.Latitude)), Median(labels.Select(l => l.Longitude)),
+            progress, cancel).ConfigureAwait(false);
+        return Solve(labels, streets, SearchMeters);
+    }
+
+    /// <summary>The streets written most often in the drawing, each by its name in the town around a point.</summary>
+    private static async Task NamedStreetsAsync(IReadOnlyList<StreetLabel> labels, Dictionary<string, List<List<(double Lat, double Lon)>>> streets,
+        NominatimGeocoder geocoder, double centerLat, double centerLon, IProgress<string>? progress, CancellationToken cancel)
+    {
         var (city, state) = await PlaceAsync(geocoder, centerLat, centerLon, cancel).ConfigureAwait(false);
 
         // The names written most often first: they are the streets the drawing is about.
@@ -379,7 +393,6 @@ internal static partial class StreetAligner
             if (found.Count > 0)
                 streets[names[i]] = found;
         }
-        return Solve(labels, streets, SearchMeters);
     }
 
     private static readonly string[] Overpass =
@@ -417,15 +430,11 @@ internal static partial class StreetAligner
         return await RoadsAsync(south, west, north, east, cancel).ConfigureAwait(false);
     }
 
-    /// <summary>Every street, road and path of OpenStreetMap in the box; empty when no server answers.</summary>
+    /// <summary>
+    /// Every street, road and path of OpenStreetMap in the box; empty when no server answers. From the map tiles of
+    /// OpenFreeMap, which are quick; from Overpass when they cannot be had.
+    /// </summary>
     internal static async Task<List<List<(double Lat, double Lon)>>> RoadsAsync(double south, double west, double north, double east,
-        CancellationToken cancel) =>
-        [.. (await NamedRoadsAsync(south, west, north, east, cancel).ConfigureAwait(false)).Select(r => r.Line)];
-
-    // The boxes already downloaded: trying again, or fitting after finding, asks for the same streets.
-    private static readonly List<(double South, double West, double North, double East, List<(string Name, List<(double Lat, double Lon)> Line)> Roads)> Boxes = [];
-
-    private static async Task<List<(string Name, List<(double Lat, double Lon)> Line)>> NamedRoadsAsync(double south, double west, double north, double east,
         CancellationToken cancel)
     {
         if (north - south > 0.15 || east - west > 0.15)
@@ -434,11 +443,15 @@ internal static partial class StreetAligner
         {
             var known = Boxes.FirstOrDefault(b => b.South <= south && b.West <= west && b.North >= north && b.East >= east).Roads;
             if (known is not null)
-                return [.. known.Where(r => r.Line.Any(p => p.Lat >= south && p.Lat <= north && p.Lon >= west && p.Lon <= east))];
+                return [.. known.Where(r => r.Any(p => p.Lat >= south && p.Lat <= north && p.Lon >= west && p.Lon <= east))];
         }
-        var query = string.Create(CultureInfo.InvariantCulture,
-            $"[out:json][timeout:60];way[\"highway\"]({south:0.######},{west:0.######},{north:0.######},{east:0.######});out geom;");
-        var roads = await AskRoadsAsync(query, cancel).ConfigureAwait(false);
+        var roads = await StreetTiles.RoadsAsync(south, west, north, east, cancel).ConfigureAwait(false);
+        if (roads is not { Count: > 0 })
+        {
+            var query = string.Create(CultureInfo.InvariantCulture,
+                $"[out:json][timeout:60];way[\"highway\"]({south:0.######},{west:0.######},{north:0.######},{east:0.######});out geom;");
+            roads = [.. (await AskRoadsAsync(query, cancel).ConfigureAwait(false)).Select(r => r.Line)];
+        }
         if (roads.Count > 0)
         {
             lock (Sync)
@@ -450,6 +463,9 @@ internal static partial class StreetAligner
         }
         return roads;
     }
+
+    // The boxes already downloaded: trying again, or fitting after finding, asks for the same streets.
+    private static readonly List<(double South, double West, double North, double East, List<List<(double Lat, double Lon)>> Roads)> Boxes = [];
 
     private static async Task<List<(string Name, List<(double Lat, double Lon)> Line)>> AskRoadsAsync(string query, CancellationToken cancel)
     {

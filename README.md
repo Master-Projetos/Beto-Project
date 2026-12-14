@@ -105,26 +105,79 @@ on any machine.
 The "KMZ de Beta" page (formerly "Simplificar KMZ") takes a busy technical `.kmz`/`.kml` (thousands of points, cables drawn
 in short pieces, dozens of colors, descriptions and data tables) and writes a map anyone can read:
 
-- **Cabos pintados por espessura** (the default): the cables are told apart by the line width they have in
-  the original map (`LineStyle/width`; 1 when the file gives none), and each width gets its own color and
-  legend entry. Width 2 starts red and width 4 blue; the colors picked are remembered per width. A width can be
-  unchecked, and the list below it says what else appears: cables start checked, points and areas unchecked;
-- **Só os cabos**: every line of the map becomes a cable, all in one layer of one color
-  (neon green #39FF14 unless another is picked; amarelo, ciano, rosa and laranja neon and branco are there too) with a dark edge drawn under each line so it stands out on any ground, and thick ("Grossos" 6 px, "Bem grossos" 10 px, "Grossíssimos" 14 px);
-  points (CTO, CEO, splice boxes, poles) and areas are left out. Lines that are not cables can be unchecked;
-- **Tudo**: every group kept, as below.
-
-In "Tudo":
-
-- the drawings are grouped by folder and color; each group becomes one legend entry, named after
-  its folder (tidied up: `CABOS_AS` → "Cabos as") or after its color ("Linhas vermelhas"). The names
-  can be changed in the list (F2); groups given the same name become one; unchecked groups are left out;
-- each entry gets one strong color (red stays red when it is free), lines are drawn thick, points
-  as big round markers without labels, and a legend is drawn in the corner of Google Earth;
+- one list with everything on the map: the cables by folder and original line width (`LineStyle/width`;
+  1 when the file gives none), the points and areas by folder name and color. Each row has a check box (what
+  shows), a color box (click to change; "Outra cor..." makes any color) and the name in the legend, which
+  can be anything. Cables start checked, points and areas unchecked;
+- the arrow of a folder opens its cables one by one, each with its own check, color and name. The right button
+  paints every selected row at once;
+- cables start colored by width: 2 red, 4 blue, the others in other colors. "Pintar de uma vez" paints every
+  cable, or those of one width; the color of a width is remembered for the next maps;
+- rows with the same name and color become one legend entry; a row with no name stays out of the legend. The
+  title of the legend can be changed and free text added below it;
+- "Espessura": "Mode" 2 px, "Molinho" 3 px, "Mediano" 4 px (the default), "Grosso" 6 px, "Bem grosso" 10 px,
+  "Grossíssimo" 14 px, with a dark edge under each line so it stands out on any ground;
 - line pieces whose ends meet are joined (branches stay apart) and straightened, nearby points become
-  one marker ("Postes (4)"), and very short lines are dropped. "Quanto simplificar" sets how far
+  one marker ("Postes (4)"), and very short lines are dropped. "Simplificar" sets how far
   this goes (Pouco: 2 m, nothing joined; Médio: 8 m, points within 40 m; Bastante: 25 m, 150 m);
 - descriptions, data tables, photos, overlays and links to other files are not carried over.
+
+## Poles (Postes)
+
+The "Postes" page brings the electricity poles of ANEEL's BDGD (Base de Dados Geográfica da Distribuidora, the public
+base every distributor sends to ANEEL; IBGE has no pole positions). Three ways:
+
+- all the poles of a city: type its name ("São José dos Campos", or "Bom Jesus - PI" when the name is in more than one
+  state). The border of the municipality comes from IBGE, and only the poles ANEEL marks with its IBGE code are kept;
+- only the poles a cable passes over: drop the `.kmz`/`.kml` of the cable and check which folders of lines are the
+  cable (those named like FIBRA, CABO, FO, REDE, CORDOALHA, DROP... start checked). Before the search, the length of
+  the lines gives a first idea (one pole every ~32 m). The poles are then picked by a model learned from 16 real
+  projects whose designer drew every pole (some 4,800), in `Poles/PolePicker.cs`:
+  1. the drawing is aligned to the base first, since a KMZ is often a few meters off the ANEEL poles (up to 9 m in
+     those projects): every corner of the cable votes for the shift that puts it on a pole, and the most voted one
+     is refined and kept unless it puts fewer corners on poles (or too few corners agree on it);
+  2. corners closer than 4 m are one node (a cable drawn pole to pole ends each span at the edge of the pole) and
+     each node takes the nearest pole of the base within 6 m, one pole per node;
+  3. a logistic model gives each node, and each pole up to 6 m under a line, the certainty that the cable passes
+     there, from how near the base pole is, how many spans meet there, how near the next node is (a cable drawn
+     twice side by side), the drawing style, etc. Poles at 50% or more are taken;
+  4. a cable drawn freehand (a point every few meters, its bends not at poles) is told apart and read with a model
+     of its own: only the poles along it count, not its corners.
+
+  A node with no pole of the base within 6 m is still a pole (85% of them were right in the projects it learned
+  from): one the distributor did not register. These go in a folder of their own in the KMZ, in red, "fora da base
+  da ANEEL". Each pole also says what it does for the cable: fim de rede, derivação, ângulo (with its degrees) or
+  passagem. The certainty shown is how often such a score was right, measured leaving each project out. Those below
+  80% of certainty show hollow on the map and as "conferir" in the KMZ balloon. Checked leaving each project out of
+  the learning, with the drawings moved up to 25 m at random, 93% of the poles picked are within 4 m of a designer's
+  pole and the other way round (F1; 96% within 8 m); the count was off by 5% in the median and within 10% in 8
+  projects of 10 (15% when drawn freehand), which is the "Previsão" shown. Drawn as long lines that only bend at the
+  corners, or freehand, F1 is 85 to 88%. The old rule (nearest pole to each corner within 15 m) gave 82%. All 16
+  projects are from one designer around São José dos Campos;
+  A cable drawn without precision (a route along a highway with a point every few hundred meters, where the poles
+  stand 10 to 50 m off the line) is beyond what that model learned. Where such a stretch is left without poles for
+  250 m or more, the row of poles that runs along it is followed: poles up to 50 m from the line that, one after the
+  other, go the way the cable goes with spans of 15 to 220 m, drifting little to the side; of all such rows, those
+  covering most of the cable (dynamic programming), only rows of four poles or more. These are marked "seguindo a
+  fileira" and always to be checked. None of the 16 projects above changed with it;
+- next to every pole of the cable, three ways of picking a given number of them, each shown on the map with a
+  click: "Espalhados por igual" (marks at equal distances along the cable, each taking the nearest free pole),
+  "Os de maior certeza" (the surest pole of each equal stretch) and "Amarração primeiro" (the ends, branches and
+  turns of the cable first, the rest evenly). When the cable has fewer poles than asked, the next most likely ones
+  fill in.
+
+The result shows on a map with the streets, rivers and towns of OpenStreetMap behind (the vector tiles of
+OpenFreeMap, drawn by the program, kept on disk for a month): the wheel zooms where the mouse is, dragging moves,
+and resting the mouse on a pole tells its code, certainty and role. Only the poles within some 250 to 500 m of the
+cable are read from the base, not the whole box around it (a 300 km route crosses half a state).
+
+Where the poles come from: the areas of the distributors (ARAT of each base, kept for a year) say which ones serve the
+city or the cable; their poles (PONNOT, `TIP_PN` = `POS`) are downloaded once per base and kept in
+`%LOCALAPPDATA%\ListaMateriais\postes` until ANEEL publishes a newer one. Only that table is read out of the
+geodatabase zip, with HTTP range requests (EDP SP: some 11 MB of a 566 MB file). Where the area of another
+distributor touches the place, the page offers to search there too. The result is saved as a KMZ (one marker per
+pole, named after the distributor's code, with its ANEEL codes, certainty and role in the balloon, and the cable,
+aligned) or a CSV (with `na_base_aneel`, `certeza`, `funcao`, `angulo` and `origem` along a cable).
 
 ## Checking a map (KMZ)
 
@@ -175,7 +228,10 @@ text `.dxf`). The file is read by the app itself, with no AutoCAD, no converter 
   streets whatever the datum. It is remembered for each file name; measure what is missing with Google Earth's ruler.
 - **Aligned by street names:** when a drawing is opened (or with "Acertar pelas ruas"), the street names written in
   it are looked up on OpenStreetMap and the fine adjustment is set to the shift that puts them on their streets. A
-  drawing that already sits on them is left alone. Only the street names, city and state are sent.
+  drawing that already sits on them is left alone. Only the street names, city and state are sent. The streets around
+  the drawing, onto which its lines are fitted, come from the vector tiles of OpenFreeMap (zoom 14, kept a month in
+  `%LOCALAPPDATA%\ListaMateriais\ruas\tiles`), and from the public Overpass servers only when the tiles cannot be had;
+  when Overpass does not answer a search in the town the user typed, each street is looked up by name instead.
 - Legends, stamps and notes drawn far from the real coordinates (near the origin, say) are left out of the map.
 - A damaged file never crashes the app: the objects that cannot be read are skipped and counted.
 
@@ -259,7 +315,7 @@ them use those copies. A machine that never had a copy with templates asks for t
 ```
 src/ListaMateriais/
   Program.cs, MainForm.cs   entry point; window with the navigation pane, file drop and shortcuts
-  Pages/                    one file per page (Gerar, Mapa, DWG, KMZ de Beta, Conferir, Apresentação, Planilha, Modelos, Cabeçalhos, Configurações, Sobre)
+  Pages/                    one file per page (Gerar, Mapa, DWG, KMZ de Beta, Postes, Conferir, Apresentação, Planilha, Modelos, Cabeçalhos, Configurações, Sobre)
   Planilhas/                paint cells and filter rows of an .xlsx
   Ui.cs, Dialogs.cs         shared look, layout helpers and the task dialogs
   *Form.cs                  dialogs of the generation flow (table selection, report data, placeholders)
@@ -271,8 +327,12 @@ src/ListaMateriais/
                             (AddressText) and their lookup (Geocoder), marker drawing and the KMZ writer;
                             KmlReader, MapSimplifier and SimpleKmzWriter for the simplified map;
                             MapChecker and IssueKmzWriter for the map check
+  Poles/                    poles of ANEEL's BDGD: file geodatabase reader (FileGdb), distributors, areas and poles
+                            (Aneel), municipalities (Ibge), which distributors serve a place (PoleFinder), poles on a
+                            cable and the three choices (PolePicker), KMZ and CSV writer; the map of the
+                            page with streets behind is Pages/PoleMap.cs
   Cad/                      DWG reader (DwgFile: pages and compression; DwgReader: objects; BitReader), DXF reader,
-                            curves to lines (CadGeometry), UTM to latitude/longitude, and the KMZ writer for drawings
+                            curves to lines (CadGeometry), UTM to latitude/longitude, street alignment (StreetAligner, StreetTiles), and the KMZ writer for drawings
   Updater.cs, UpdateBanner.cs   updates from the GitHub releases
   Config.cs                 settings (%APPDATA%\ListaMateriais\settings.json) and templates
 tests/ListaMateriais.Tests/ parsers and the KMZ writer; Samples/ has made-up TCE PDFs. The DWG tests read real
